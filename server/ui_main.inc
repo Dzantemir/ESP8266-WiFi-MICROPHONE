@@ -74,6 +74,9 @@ CALLBACK FUNCTION MainDlgProc()
                 ' streams.
                 KillTimer CB.HNDL, %IDT_DEVCHANGE
                 AddLog "[DEV] Device change debounce complete - flagging WaveOut reopen"
+                ' FIX: WaveOut ids are indexes and shift when audio devices come/go;
+                ' re-resolve each device's saved output by NAME before reopening.
+                RefreshWaveDeviceIds
                 LOCAL dt_rc AS LONG
                 FOR dt_rc = 0 TO %MAX_DEVICES - 1
                     ' 6.2-fix: read dwRunning under CS
@@ -366,9 +369,21 @@ CALLBACK FUNCTION MainDlgProc()
                 IF nLogLen > 0 THEN
                     sLogLine = PEEK$(pLogBuf, nLogLen)
                     CONTROL SEND g_hDlg, %IDC_LOG, %WM_GETTEXTLENGTH, 0, 0 TO nCurLen
-                    IF nCurLen > 32768 THEN
-                        CONTROL SET TEXT g_hDlg, %IDC_LOG, ""
-                        nCurLen = 0
+                    IF nCurLen > %LOG_TRIM_CHARS THEN
+                        ' FIX: trim the oldest half (at a line boundary) instead of
+                        ' relying on a threshold above the edit control's own limit.
+                        LOCAL nLogLines AS LONG
+                        LOCAL nCutPos   AS LONG
+                        LOCAL zNulLog   AS STRINGZ * 2
+                        CONTROL SEND g_hDlg, %IDC_LOG, %EM_GETLINECOUNT, 0, 0 TO nLogLines
+                        CONTROL SEND g_hDlg, %IDC_LOG, %EM_LINEINDEX, nLogLines \ 2, 0 TO nCutPos
+                        IF nCutPos > 0 THEN
+                            CONTROL SEND g_hDlg, %IDC_LOG, %EM_SETSEL, 0, nCutPos
+                            CONTROL SEND g_hDlg, %IDC_LOG, %EM_REPLACESEL, 0, VARPTR(zNulLog)
+                        ELSE
+                            CONTROL SET TEXT g_hDlg, %IDC_LOG, ""
+                        END IF
+                        CONTROL SEND g_hDlg, %IDC_LOG, %WM_GETTEXTLENGTH, 0, 0 TO nCurLen
                     END IF
                     CONTROL SEND g_hDlg, %IDC_LOG, %EM_SETSEL, nCurLen, nCurLen
                     CONTROL SEND g_hDlg, %IDC_LOG, %EM_REPLACESEL, 0, STRPTR(sLogLine)

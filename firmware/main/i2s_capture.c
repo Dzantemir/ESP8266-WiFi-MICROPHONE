@@ -51,6 +51,16 @@ static inline int server_adpcm_max_samples(int channels)
     return (channels == 2) ? SERVER_ADPCM_MAX_BYTES_PER_CH_STEREO * 2
                            : SERVER_ADPCM_MAX_BYTES_MONO * 2;
 }
+/* Sample count I2S DMA actually receives for a given frame duration: the
+ * pipeline aligns it down (16-bit: &= ~7, 24-bit: &= ~3; see
+ * pipeline_compute_frame_params). Used to pick a fallback frame that cannot
+ * violate DMA_MIN_SAMPLES. */
+static uint32_t frame_samples_aligned(uint32_t sample_rate, uint32_t ms, int bits_per_sample)
+{
+    uint32_t samples = sample_rate * ms / 1000U;
+    return samples & ((bits_per_sample == 16) ? ~7U : ~3U);
+}
+
 #define DMA_POOL_TARGET_MS 80 /* current target (was 256ms) */
 /* Upper bound for the chosen frame duration — menuconfig
  * STREAMER_MAX_FRAME_MS (board_audio.h), default 60 = old behaviour.
@@ -127,8 +137,12 @@ uint32_t i2s_capture_compute_frame_ms_max(uint32_t sample_rate, int channels,
 {
     max_frame_ms = clamp_max_frame_ms(max_frame_ms);
 
+    /* FIX (frame-geometry-floor): invalid geometry input is also "no valid
+     * geometry" — return the 0 sentinel instead of a fake frame duration
+     * (contract documented at the _max variants in i2s_capture.h). In-tree
+     * callers pass validated values; this keeps the contract uniform. */
     if (sample_rate == 0 || (channels != 1 && channels != 2))
-        return (max_frame_ms < 20U) ? max_frame_ms : 20U;
+        return 0;
 
     /* bytes per sample in the packet payload */
     int bps;
@@ -216,7 +230,56 @@ uint32_t i2s_capture_compute_frame_ms_max(uint32_t sample_rate, int channels,
             continue;
         return (uint32_t)ms;
     }
-    return (max_frame_ms < 20U) ? max_frame_ms : 20U;
+
+    /* FIX (frame-geometry-floor): the old code ended with
+     *     return (max_frame_ms < 20U) ? max_frame_ms : 20U;
+     * which could hand back a frame BELOW the DMA minimum that the rest of
+     * this function treats as a HARD constraint — e.g. 8 kHz / 11.025 kHz
+     * with max_frame_ms = 5..15 ms returned 40..120 samples, and
+     * i2s_capture_init() then rejects the config (samples_per_frame <
+     * DMA_MIN_SAMPLES) so the stream never starts. max_frame_ms < 20 ms is
+     * reachable at runtime: start_streaming() lowers the bound 1 ms at a
+     * time when the DRAM for the current frame is not available.
+     *
+     * New semantics:
+     *   - return the smallest frame within the caller's bound that STILL
+     *     satisfies DMA-min / MTU / even-sample;
+     *   - if max_frame_ms is too small to carry DMA_MIN_SAMPLES samples at
+     *     this rate, return 0 — a sentinel meaning "no valid geometry", NOT
+     *     a frame duration. Callers (pipeline_compute_frame_params) turn it
+     *     into a clean ESP_ERR_INVALID_STATE; it must never reach
+     *     i2s_capture_init(). Returning a short frame instead would only
+     *     move the failure one step later (refused start or DMA underrun).
+     */
+    {
+        int best = 0;
+        for (uint32_t ms = MIN_FRAME_MS; ms <= max_frame_ms; ms++)
+        {
+            uint32_t n = frame_samples_aligned(sample_rate, ms, bits_per_sample);
+            if (n < (uint32_t)DMA_MIN_SAMPLES)
+                continue;
+            if (n > (uint32_t)max_samples)
+                continue;
+            if (codec_mode != 1 && (n & 1U))
+                continue;
+            best = (int)ms;
+            break;
+        }
+        if (best > 0)
+        {
+            if (best != max_ms)
+                ESP_LOGW(TAG, "fallback: no frame ms in (1..%d) fits - using %d ms "
+                              "(DMA floor, %" PRIu32 " samples)",
+                         max_ms, best,
+                         frame_samples_aligned(sample_rate, (uint32_t)best, bits_per_sample));
+            return (uint32_t)best;
+        }
+        ESP_LOGE(TAG, "no DMA-safe frame: rate=%" PRIu32 " ch=%d codec=%d bits=%d "
+                      "max_frame_ms=%" PRIu32 " (need >= %d samples/frame)",
+                 sample_rate, channels, codec_mode, bits_per_sample,
+                 max_frame_ms, DMA_MIN_SAMPLES);
+        return 0;
+    }
 }
 
 /* RawTX air-time constrained variant (2-E HIGH #14). The base function

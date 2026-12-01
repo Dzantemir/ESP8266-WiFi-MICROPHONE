@@ -59,8 +59,11 @@
  *   with audio_bitrate in bps and frame_ms in ms. If audio_bitrate is so
  *   high that no preferred frame_ms satisfies this (e.g. 48 kHz/24-bit/
  *   stereo PCM at 1536 kbps), the function returns the largest frame_ms
- *   that fits MTU (stream will have drops). ADPCM is unaffected (bitrate
- *   <= 384 kbps, always fits). */
+ * that fits MTU (stream will have drops). ADPCM is unaffected (bitrate
+ * <= 384 kbps, always fits).
+ * Returns 0 when no frame duration within the active bound satisfies the
+ * DMA minimum — 0 is the "no valid geometry" sentinel, NOT a frame
+ * duration (full contract at the _max variants below). */
 uint32_t i2s_capture_compute_frame_ms(uint32_t sample_rate, int channels,
                                        int codec_mode, int bits_per_sample);
 
@@ -85,7 +88,13 @@ uint32_t i2s_capture_compute_frame_ms_rawtx(uint32_t sample_rate, int channels,
  * STREAMER_MAX_FRAME_MS. start_streaming() uses these to step down when the
  * DRAM needed for the chosen frame (pools + I2S DMA + task buffers) is not
  * available: 60 ms @ 48 kHz needs ~37 KB, more than an ESP8266 has left next
- * to WiFi/lwIP. */
+ * to WiFi/lwIP.
+ * Return value 0 is a SENTINEL meaning "no valid geometry", NOT a frame
+ * duration: no frame within max_frame_ms satisfies the DMA minimum at this
+ * sample rate (e.g. 8 kHz with a bound below 16 ms), or the geometry inputs
+ * are invalid (rate 0, channels not 1/2). Callers must refuse to start —
+ * pipeline_compute_frame_params turns it into ESP_ERR_INVALID_STATE — and
+ * must never pass such a frame to i2s_capture_init(). */
 uint32_t i2s_capture_compute_frame_ms_max(uint32_t sample_rate, int channels,
                                           int codec_mode, int bits_per_sample,
                                           uint32_t max_frame_ms);

@@ -77,23 +77,32 @@ SUB SendStop(BYVAL targetIP AS DWORD, BYVAL targetPort AS DWORD, _
     LOCAL sndBuf AS STRING
     LOCAL seq AS LONG
     LOCAL slot AS LONG
+    LOCAL stopTry AS LONG
 
     slot = discSlot
-
-    sndBuf = CHR$(%EASSP_MAGIC0, %EASSP_MAGIC1, %EASSP_VER, %CMD_STOP)
-    seq = InterlockedIncrement(g_seqCnt)   ' capture return atomically
-    sndBuf = sndBuf & CHR$(LO(BYTE, seq), HI(BYTE, seq), 0, 0)
 
     IF DiscAnyOpen() = 0 THEN
         AddLog "[STOP] SendStop SKIP - no discovery ports open"
         EXIT SUB
     END IF
-    ERRCLEAR
-    DiscSendOne slot, targetIP, targetPort, sndBuf
-    IF ERR THEN
-        AddLog "[STOP] SendStop FAILED err=" & TRIM$(STR$(ERR)) & _
-               " to " & FormatIP(targetIP) & ":" & TRIM$(STR$(targetPort))
-    END IF
+
+    ' FIX: STOP is UDP and was sent only once (CONFIGURE is sent 3x). If that
+    ' single datagram was lost the ESP kept streaming until its 15 s watchdog.
+    ' Send it 3x with a short gap, each with its own seq. A repeated STOP is
+    ' harmless: the ESP treats STOP while idle as a no-op.
+    FOR stopTry = 1 TO 3
+        sndBuf = CHR$(%EASSP_MAGIC0, %EASSP_MAGIC1, %EASSP_VER, %CMD_STOP)
+        seq = InterlockedIncrement(g_seqCnt)   ' capture return atomically
+        sndBuf = sndBuf & CHR$(LO(BYTE, seq), HI(BYTE, seq), 0, 0)
+        ERRCLEAR
+        DiscSendOne slot, targetIP, targetPort, sndBuf
+        IF ERR THEN
+            AddLog "[STOP] SendStop FAILED err=" & TRIM$(STR$(ERR)) & _
+                   " to " & FormatIP(targetIP) & ":" & TRIM$(STR$(targetPort))
+            EXIT FOR
+        END IF
+        IF stopTry < 3 THEN SLEEP 20
+    NEXT stopTry
 END SUB
 
 ' SendStopForced - Send STOP command during shutdown.
@@ -115,19 +124,24 @@ SUB SendStopForced(BYVAL targetIP AS DWORD, BYVAL targetPort AS DWORD, _
     LOCAL seq AS LONG
     LOCAL slot AS LONG
     LOCAL f AS LONG
+    LOCAL stopTry AS LONG
 
     slot = discSlot
-
-    sndBuf = CHR$(%EASSP_MAGIC0, %EASSP_MAGIC1, %EASSP_VER, %CMD_STOP)
-    seq = InterlockedIncrement(g_seqCnt)
-    sndBuf = sndBuf & CHR$(LO(BYTE, seq), HI(BYTE, seq), 0, 0)
 
     ' Get socket fNum directly (bypasses DiscSendOne's g_bShuttingDown guard)
     f = DiscFNumBySlot(slot)
     IF f > 0 THEN
-        ERRCLEAR
-        UDP SEND #f, AT targetIP, targetPort, sndBuf
-        ERRCLEAR
+        ' FIX: send 3x (see SendStop) - a single lost datagram left the ESP
+        ' streaming until its watchdog expired.
+        FOR stopTry = 1 TO 3
+            sndBuf = CHR$(%EASSP_MAGIC0, %EASSP_MAGIC1, %EASSP_VER, %CMD_STOP)
+            seq = InterlockedIncrement(g_seqCnt)
+            sndBuf = sndBuf & CHR$(LO(BYTE, seq), HI(BYTE, seq), 0, 0)
+            ERRCLEAR
+            UDP SEND #f, AT targetIP, targetPort, sndBuf
+            ERRCLEAR
+            IF stopTry < 3 THEN SLEEP 10
+        NEXT stopTry
     END IF
 END SUB
 

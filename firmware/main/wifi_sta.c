@@ -170,11 +170,18 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
 
             ESP_LOGI(TAG, "TX power set to %u dBm", (unsigned)s_ctx.tx_power_x);
 
-            err = esp_wifi_set_inactive_time(ESP_IF_WIFI_STA, 10);
+            /* Beacon-loss timeout from menuconfig (STREAMER_WIFI_INACTIVE_TIME_S). */
+            err = esp_wifi_set_inactive_time(ESP_IF_WIFI_STA, (uint16_t)WIFI_INACTIVE_TIME_S);
             if (err != ESP_OK)
             {
-                ESP_LOGE(TAG, "esp_wifi_set_inactive_time failed: %s", esp_err_to_name(err));
+                ESP_LOGE(TAG, "esp_wifi_set_inactive_time(%u) failed: %s",
+                         (unsigned)WIFI_INACTIVE_TIME_S, esp_err_to_name(err));
                 s_ctx.config_err = err;
+            }
+            else
+            {
+                ESP_LOGI(TAG, "WiFi inactive (beacon-loss) time: %u s",
+                         (unsigned)WIFI_INACTIVE_TIME_S);
             }
 
             /* Set DHCP hostname (for consistency, even in raw mode). */
@@ -1209,7 +1216,7 @@ bool wifi_sta_is_connected(void)
     return (xEventGroupGetBits(s_wifi_evt) & WIFI_EVT_CONNECTED) != 0;
 }
 
-void wifi_sta_set_tx_power(uint8_t tx_power)
+esp_err_t wifi_sta_set_tx_power(uint8_t tx_power)
 {
     if (tx_power > WIFI_TX_POWER_MAX)
         tx_power = WIFI_TX_POWER_MAX;
@@ -1226,6 +1233,7 @@ void wifi_sta_set_tx_power(uint8_t tx_power)
                  (unsigned)tx_power, esp_err_to_name(err));
     else
         ESP_LOGI(TAG, "TX power set to %u dBm", (unsigned)tx_power);
+    return err; /* FIX: AT+TXPWR reports the real result instead of always "applied" */
 }
 
 esp_err_t wifi_sta_reconfigure(const char *ssid, const char *password)

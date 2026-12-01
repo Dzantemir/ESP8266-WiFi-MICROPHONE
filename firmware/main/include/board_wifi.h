@@ -104,6 +104,18 @@
 #define WIFI_DHCP_FALLBACK_MS   8000
 #endif
 
+/* Station "inactive time" in seconds (esp_wifi_set_inactive_time): disconnect
+ * from the AP when no beacon was received for this long. menuconfig:
+ * STREAMER_WIFI_INACTIVE_TIME_S. The SDK default is 6 s, it rejects < 3. */
+#ifdef CONFIG_STREAMER_WIFI_INACTIVE_TIME_S
+#define WIFI_INACTIVE_TIME_S    CONFIG_STREAMER_WIFI_INACTIVE_TIME_S
+#else
+#define WIFI_INACTIVE_TIME_S    10
+#endif
+#if WIFI_INACTIVE_TIME_S < 3
+#error "STREAMER_WIFI_INACTIVE_TIME_S must be >= 3 (esp_wifi_set_inactive_time limit)"
+#endif
+
 /* While running on the static fallback, retry DHCP this often (only when
  * not streaming) so the lease gets renewed instead of going stale forever. */
 #define WIFI_STATIC_REFRESH_MS  (10U * 60U * 1000U)

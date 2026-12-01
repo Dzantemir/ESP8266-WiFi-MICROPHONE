@@ -33,6 +33,8 @@ MACRO ResetPipelineState()
     plcLLen = 0
     pktRecv = 0
     lastSeq = 0
+    oooRun = 0
+    oooLastSeq = 0
     lostPkt = 0
     oooPkt  = 0
     ' Reset per-device stats + stall-detection baseline (fresh start).
@@ -62,6 +64,8 @@ THREAD FUNCTION AudioThread(BYVAL param AS DWORD) AS DWORD
     LOCAL pcmLen AS LONG
     LOCAL seqNum AS WORD
     LOCAL lastSeq AS WORD
+    LOCAL oooLastSeq AS WORD    ' seq of the previous backward ("late") packet
+    LOCAL oooRun AS LONG        ' consecutive backward packets whose seq counts up by 1
     LOCAL pktRecv AS DWORD
     LOCAL predictor AS INTEGER
     LOCAL stepIndex AS LONG
@@ -361,6 +365,13 @@ THREAD FUNCTION AudioThread(BYVAL param AS DWORD) AS DWORD
     LOCAL ringEverStarted AS LONG  ' 1 after first ring play ON (faster refill on reconnect)
     LOCAL underrunCount AS LONG    ' Underruns in current adaptation interval
     LOCAL overflowCount AS LONG    ' Overflows in current adaptation interval
+    LOCAL catchupMax AS LONG       ' Latency catch-up threshold (bytes)
+    LOCAL catchupDrop AS LONG      ' Bytes dropped by a catch-up event
+    LOCAL catchupHeldMs AS LONG    ' Ring depth (ms) when the catch-up fired
+    LOCAL catchupCount AS LONG     ' Catch-up events since stream start
+    LOCAL catchupKeep AS LONG      ' Bytes to keep in the ring after a catch-up
+    LOCAL catchupQ AS LONG         ' WaveOut buffers currently queued (catch-up calc)
+    LOCAL catchupFi AS LONG        ' Loop index for catchupQ
     LOCAL lastAdaptTick AS DWORD   ' Last adaptive adjustment time
     LOCAL bytesPerMs AS LONG       ' actualSmpRate * nCh * (outBits/8) / 1000
     LOCAL feedNeed AS LONG         ' Temp: bytes needed to (re)start consumer
@@ -439,7 +450,9 @@ THREAD FUNCTION AudioThread(BYVAL param AS DWORD) AS DWORD
             g_Devs(idx).hWaveOut = 0
             LeaveCriticalSection g_csDev
         END IF
-        HeapFree g_hHeap, 0, interleaveBuf
+        ' FIX: decodePtr was leaked here when only interleaveBuf failed.
+        IF interleaveBuf THEN HeapFree g_hHeap, 0, interleaveBuf : interleaveBuf = 0
+        IF decodePtr     THEN HeapFree g_hHeap, 0, decodePtr     : decodePtr     = 0
         HeapFree g_hHeap, 0, ringPtr
         FOR wIdx2 = 0 TO %NUM_WAVE_BUFS - 1
             IF pcmPtrs(wIdx2) THEN HeapFree g_hHeap, 0, pcmPtrs(wIdx2)
@@ -962,7 +975,10 @@ THREAD FUNCTION AudioThread(BYVAL param AS DWORD) AS DWORD
                 ELSE
                     g_dumpBits = 16  ' ADPCM decodes to 16-bit
                 END IF
-                g_dumpFileIdx = 1
+                ' FIX: INCR instead of "= 1". ToggleDump resets the index to 0, so
+                ' the first file is _1.wav; after a format change g_dumpWavReady is
+                ' cleared and the next file becomes _2.wav instead of overwriting _1.wav.
+                INCR g_dumpFileIdx
                 OpenNewDumpFile
             END IF
             LeaveCriticalSection g_csDump
@@ -1114,12 +1130,39 @@ THREAD FUNCTION AudioThread(BYVAL param AS DWORD) AS DWORD
         ' DISCARD it. Playing a late packet produces a backwards audio segment
         ' -> click. This is what WebRTC/GStreamer do.
         IF oooPkt THEN
+            ' FIX: early HOTRESTART. The check above needs lastSeq > 1000, so if
+            ' the ESP restarted its stream before ~1000 packets, EVERY packet of
+            ' the new stream looked "late" until its seq caught up with the old
+            ' lastSeq -> seconds of silence (and the stall watchdog never fired,
+            ' because dwLastPktTick is refreshed below).
+            ' A genuine late/reordered packet is a lone stray: the next packet
+            ' continues from lastSeq+1 and is accepted (which clears oooRun).
+            ' A restarted stream instead delivers a RUN of backward packets whose
+            ' seq counts up by 1 and whose timestamp restarted from ~0.
+            IF pktTimestamp < 1000 THEN
+                IF oooRun > 0 AND CLNG(seqNum) = ((CLNG(oooLastSeq) + 1) AND &HFFFF&) THEN
+                    INCR oooRun
+                ELSE
+                    oooRun = 1
+                END IF
+                oooLastSeq = seqNum
+            ELSE
+                oooRun = 0
+            END IF
+            IF oooRun >= 5 THEN
+                AddLog "[AUD] dev #" & TRIM$(STR$(idx)) & _
+                       ": HOTRESTART detected (early, seq " & TRIM$(STR$(lastSeq)) & _
+                       " -> " & TRIM$(STR$(seqNum)) & ") - resetting jitter buffer"
+                ResetPipelineState     ' also clears oooRun
+                ITERATE DO
+            END IF
             EnterCriticalSection g_csDev
             g_Devs(idx).dwPktOOO    = g_Devs(idx).dwPktOOO + 1
             g_Devs(idx).dwLastPktTick = GetTickCount()
             LeaveCriticalSection g_csDev
             ITERATE DO
         END IF
+        oooRun = 0
         lastSeq = seqNum
 
         ' ---- BWSOLA PLC loss detection ----
@@ -1331,7 +1374,11 @@ pcm_ready:
         ' For ADPCM codec: write decoded 16-bit PCM from decodePtr to WAV file.
         ' (PCM codec is already handled above with raw payload write.)
         ' so only the selected device's decoded PCM is dumped.
-        IF g_bDumping AND pktCodec = %CODEC_ID AND g_hDumpFile AND pcmLen > 0 _
+        ' FIX: AND is bitwise in PowerBASIC. "g_bDumping AND ... AND g_hDumpFile"
+        ' used the FREEFILE number as a bit mask (1 AND even-number = 0 -> the
+        ' ADPCM dump was silently never written). Compare with 0 explicitly so
+        ' every operand is a proper boolean (-1 / 0).
+        IF g_bDumping <> 0 AND pktCodec = %CODEC_ID AND g_hDumpFile <> 0 AND pcmLen > 0 _
            AND (g_dumpIp = 0 OR devIP = g_dumpIp) THEN
             EnterCriticalSection g_csDump
             IF g_hDumpFile THEN
@@ -1521,6 +1568,47 @@ pcm_ready:
                     AddLog "[AUD] dev #" & TRIM$(STR$(idx)) & _
                            ": ring overflow (drop oldest) overflows=" & _
                            TRIM$(STR$(overflowCount)) & " used=" & TRIM$(STR$(ringUsed))
+                END IF
+            END IF
+        END IF
+
+        ' ---- LATENCY CATCH-UP ----
+        ' FIX: after a WiFi stall the network can deliver a BURST of queued packets
+        ' (seen in the field: ~7 s of audio within 1 s). The ring (256 KB = ~2.7 s)
+        ' filled up, "drop oldest" only trimmed it to its capacity, and since the
+        ' consumer then plays at 1x while the producer is back at 1x, the ring
+        ' stayed full -> the sound lagged by ~2.7 s until the stream was restarted.
+        ' When the ring holds more than %LATENCY_CATCHUP_MS (and at least 2x the
+        ' adaptive ceiling) drop the OLDEST whole frames, leaving a total depth of
+        ' about ringTargetBytes (ring + frames already queued in WaveOut).
+        ' One click at the cut, then the latency is back to normal.
+        IF %LATENCY_CATCHUP_MS > 0 AND ringPtr <> 0 AND frameBytes > 0 AND bytesPerMs > 0 THEN
+            catchupMax = bytesPerMs * %LATENCY_CATCHUP_MS
+            IF catchupMax < ringMaxBytes * 2 THEN catchupMax = ringMaxBytes * 2
+            IF ringUsed > catchupMax THEN
+                catchupHeldMs = ringUsed \ bytesPerMs
+                ' The WaveOut queue (up to 16 frames) already holds audio, so keep
+                ' only (target - queued) in the ring: total depth ~= ringTargetBytes,
+                ' the same as in normal steady state. At least 2 frames are kept.
+                catchupQ = 0
+                FOR catchupFi = 0 TO %NUM_WAVE_BUFS - 1
+                    IF (whdrs(catchupFi).dwFlags AND %WHDR_INQUEUE) <> 0 THEN INCR catchupQ
+                NEXT catchupFi
+                catchupKeep = ringTargetBytes - catchupQ * frameBytes
+                IF catchupKeep < frameBytes * 2 THEN catchupKeep = frameBytes * 2
+                catchupDrop = ringUsed - catchupKeep
+                catchupDrop = catchupDrop - (catchupDrop MOD frameBytes)   ' whole frames only
+                IF catchupDrop > 0 THEN
+                    ringR = (ringR + catchupDrop) MOD ringCap
+                    ringUsed = ringUsed - catchupDrop
+                    INCR catchupCount
+                    IF catchupCount <= 5 OR (catchupCount MOD 20) = 0 THEN
+                        AddLog "[AUD] dev #" & TRIM$(STR$(idx)) & _
+                               ": latency catch-up #" & TRIM$(STR$(catchupCount)) & _
+                               " - ring held " & TRIM$(STR$(catchupHeldMs)) & _
+                               " ms, dropped " & TRIM$(STR$(catchupDrop \ bytesPerMs)) & _
+                               " ms of old audio (packet burst / stall recovery)"
+                    END IF
                 END IF
             END IF
         END IF
@@ -1751,6 +1839,7 @@ reopen_waveout:
         predictor2 = 0
         stepIndex2 = 0
         lastSeq = 0
+        oooRun = 0 : oooLastSeq = 0
 
         ' Reset PLC + skip + fade state for new format. Ring state is reset LATER
         ' (after actualSmpRate/outBits recomputed so bytesPerMs reflects new format).
@@ -1936,6 +2025,20 @@ FeedWaveOut:
             ' click, then pause the consumer (ringPlaying=0). The gate in
             ' the main loop will re-enable it once ringUsed >= ringMinBytes
             ' (faster refill after first underrun).
+            ' FIX (false underrun): the consumer drains the ring greedily into the
+            ' WaveOut queue, so "ring < 1 frame" is the NORMAL state while WaveOut
+            ' still holds queued audio. Previously that was counted as an underrun
+            ' and paused the consumer (ringPlaying=0) until ringMinBytes
+            ' re-accumulated -> the real buffer depth shrank to ~40..120 ms and the
+            ' adaptive logic kept growing the target for no reason. Now it is a real
+            ' underrun only when WaveOut itself has run dry (inQ = 0).
+            ' Set %FEED_REAL_UNDERRUN_ONLY = 0 in config.inc to restore the old behavior.
+            LOCAL inQ AS LONG, qFi AS LONG
+            inQ = 0
+            FOR qFi = 0 TO %NUM_WAVE_BUFS - 1
+                IF (whdrs(qFi).dwFlags AND %WHDR_INQUEUE) <> 0 THEN INCR inQ
+            NEXT qFi
+            IF %FEED_REAL_UNDERRUN_ONLY <> 0 AND inQ > 0 THEN EXIT DO
             IF ringEverStarted THEN
                 INCR underrunCount
                 IF underrunCount <= 3 OR (underrunCount MOD 50) = 0 THEN
@@ -1944,11 +2047,6 @@ FeedWaveOut:
                            " need=" & TRIM$(STR$(frameBytes)) & _
                            " #" & TRIM$(STR$(underrunCount))
                 END IF
-                LOCAL inQ AS LONG, qFi AS LONG
-                inQ = 0
-                FOR qFi = 0 TO %NUM_WAVE_BUFS - 1
-                    IF (whdrs(qFi).dwFlags AND %WHDR_INQUEUE) <> 0 THEN INCR inQ
-                NEXT qFi
                 IF inQ = 0 AND freeIdx >= 0 THEN
                     ' WaveOut truly empty — inject one silence frame
                     RingFillZero pcmPtrs(freeIdx), frameBytes

@@ -229,6 +229,10 @@ FUNCTION PBMAIN() AS LONG
         %ES_MULTILINE OR %ES_READONLY OR %ES_AUTOVSCROLL, _
         %WS_EX_CLIENTEDGE
 
+    ' FIX: raise the edit control's text limit (default 32767 chars -> the log
+    ' froze once it was reached; see %LOG_MAX_CHARS in config.inc).
+    CONTROL SEND g_hDlg, %IDC_LOG, %EM_LIMITTEXT, %LOG_MAX_CHARS, 0
+
     ' Monospace font for log
     LOCAL hMono AS DWORD
     FONT NEW "Courier New", 9 TO hMono

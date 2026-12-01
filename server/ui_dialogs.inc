@@ -27,7 +27,7 @@ CALLBACK FUNCTION AddDeviceProc()
 
                 ' Parse IP address (dotted quad -> DWORD in network byte order)
                 targetIP = inet_addr(BYCOPY sIP)
-                IF targetIP = %INADDR_NONE THEN
+                IF IsInvalidIPv4(targetIP) THEN
                     MSGBOX "Invalid IP address: " & sIP, %MB_ICONWARNING, "Add Device"
                     FUNCTION = 1
                     EXIT FUNCTION

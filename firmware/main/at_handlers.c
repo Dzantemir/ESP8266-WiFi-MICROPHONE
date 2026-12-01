@@ -1436,7 +1436,7 @@ static void cmd_status_impl(void)
     svc_port_status_t st;
     svc_port_get_status(&st);
 
-  //  extern void mxr_dump(void);
+   // extern void mxr_dump(void);
    // mxr_dump();
 
     at_send_data("+STATUS:firmware=" FIRMWARE_VERSION "\r\n");

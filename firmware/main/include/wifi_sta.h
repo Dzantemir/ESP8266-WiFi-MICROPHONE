@@ -35,6 +35,6 @@ esp_err_t wifi_sta_deinit(void);
 esp_err_t wifi_sta_reconfigure(const char *ssid, const char *password);
 esp_err_t wifi_sta_wait_connected(uint32_t timeout_ms);
 bool wifi_sta_is_connected(void);
-void wifi_sta_set_tx_power(uint8_t tx_power);
+esp_err_t wifi_sta_set_tx_power(uint8_t tx_power);
 
 #endif /* WIFI_STA_H */

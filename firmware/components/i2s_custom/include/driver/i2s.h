@@ -1,4 +1,4 @@
-// Copyright 2018-2025 Espressif Systems (Shanghai) PTE LTD
+﻿// Copyright 2018-2025 Espressif Systems (Shanghai) PTE LTD
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -157,7 +157,7 @@ extern "C"
         I2S_DRV_INSTALLING,    /*!< Allocated, hardware being configured */
         I2S_DRV_STOPPED,       /*!< Installed, DMA halted, safe to reconfigure */
         I2S_DRV_RUNNING,       /*!< DMA active, write/read allowed */
-        I2S_DRV_RECONFIGURING, /*!< set_clk/zero in progress — write/read blocked */
+        I2S_DRV_RECONFIGURING, /*!< set_clk in progress — write/read blocked */
         I2S_DRV_STOPPING,      /*!< stop in progress — waiting for users to drain */
         I2S_DRV_UNINSTALLING,  /*!< uninstall in progress — waiting for users to drain */
     } i2s_drv_state_t;
@@ -195,27 +195,29 @@ extern "C"
     /**
      * @brief Uninstall I2S driver.
      *
-     * The driver releases the DMA queues, the api_lock and the idle event
-     * group, but does NOT delete the event queue.
+     * The driver releases the DMA queues, the api_lock, the idle event group
+     * and the event queue created during install.
      *
-     * NOTE ON EVENT-QUEUE OWNERSHIP (memory-leak hazard):
-     * If a queue was created by the driver during install (i.e. the caller
-     * passed a non-NULL @c i2s_queue pointer), uninstall detaches it but
-     * leaves it valid and allocated. The application MUST call
-     * vQueueDelete() on that QueueHandle after it has stopped using it —
-     * otherwise the queue and its storage are leaked. The handle written to
-     * *i2s_queue during install is the one to delete.
-     *
-     * If the application supplied its own queue (created outside the driver),
-     * it owns it in all cases and must delete it itself.
+     * NOTE ON EVENT-QUEUE OWNERSHIP:
+     * The event queue is created by the driver during install (the handle is
+     * returned through @c i2s_queue) and is DELETED by uninstall, exactly as
+     * in the original ESP8266 SDK driver. After uninstall the handle is
+     * invalid: the application must not use it and must NOT call
+     * vQueueDelete() on it. Do not pass a queue you created yourself as
+     * @c i2s_queue — the driver takes ownership of it.
      */
     esp_err_t i2s_driver_uninstall(i2s_port_t i2s_num);
 
     /**
      * @brief Write data to I2S DMA transmit buffer.
      *
-     * On timeout (ticks_to_wait expired before all @p size bytes could be queued),
-     * returns ESP_OK and *bytes_written < size. Always check *bytes_written.
+     * @p ticks_to_wait is a total budget for transfer waits, shared by
+     * initial API-lock acquisition, the data mutex and DMA-buffer waits; it is
+     * not a per-buffer timeout. Small non-blocking bookkeeping may add overhead.
+     *
+     * A DMA-space timeout returns ESP_OK with *bytes_written < size. An API-lock
+     * timeout returns ESP_ERR_TIMEOUT; a stopped driver returns
+     * ESP_ERR_INVALID_STATE if no bytes were accepted.
      */
     esp_err_t i2s_write(i2s_port_t i2s_num,
                         const void *src,
@@ -226,7 +228,11 @@ extern "C"
     /**
      * @brief Read data from I2S DMA receive buffer.
      *
-     * On timeout returns ESP_OK and *bytes_read < size. Always check *bytes_read.
+     * @p ticks_to_wait is a total budget for transfer waits, as in i2s_write().
+     *
+     * A data-availability timeout returns ESP_OK and *bytes_read < size. An
+     * API-lock timeout returns ESP_ERR_TIMEOUT. If the driver is stopped while
+     * the call is blocked and no bytes were read, returns ESP_ERR_INVALID_STATE.
      */
     esp_err_t i2s_read(i2s_port_t i2s_num,
                        void *dest,
@@ -252,8 +258,15 @@ extern "C"
     /**
      * @brief Zero the contents of the TX/RX DMA buffers.
      *
-     * If the driver was RUNNING, it is restarted after zeroing.
-     * If the driver was STOPPED, it remains STOPPED.
+     * Non-destructive, as in the original SDK driver: the buffers are
+     * memset to zero under the data mutex. The driver is NOT stopped or
+     * restarted, the DMA queues are NOT reset and writers/readers are NOT
+     * interrupted — in-flight transfers keep their cursors and only see
+     * zeroed buffer contents.
+     *
+     * @return ESP_OK, ESP_ERR_INVALID_ARG / ESP_ERR_INVALID_STATE, or
+     *         ESP_ERR_TIMEOUT if the API lock or a DMA data mutex could not be
+     *         taken within I2S_API_LOCK_TIMEOUT_MS (buffers may be partly zeroed).
      */
     esp_err_t i2s_zero_dma_buffer(i2s_port_t i2s_num);
 
@@ -271,7 +284,11 @@ extern "C"
     /**
      * @brief Query the current driver lifecycle state.
      *
-     * Returns I2S_DRV_UNINIT if the driver is not installed.
+     * Returns I2S_DRV_UNINIT if the driver is not installed. Unlike the
+     * regular data/control APIs this never touches api_lock, so it also
+     * reports the transient states (I2S_DRV_INSTALLING, I2S_DRV_STOPPING,
+     * I2S_DRV_RECONFIGURING, I2S_DRV_UNINSTALLING) while another task is
+     * inside a control call.
      */
     i2s_drv_state_t i2s_get_driver_state(i2s_port_t i2s_num);
 
@@ -294,11 +311,12 @@ extern "C"
      * @param src_bits            Source audio bit (8, 16 or 24)
      * @param aim_bits            Target bits (16 or 32, must be > src_bits)
      * @param[out] bytes_written  Number of source bytes written
-     * @param ticks_to_wait       TX buffer wait timeout in RTOS ticks
+     * @param ticks_to_wait       Total transfer-wait budget in RTOS ticks
      * @return
-     *     - ESP_OK              Success
-     *     - ESP_ERR_INVALID_ARG Parameter error
-     *     - ESP_ERR_NO_MEM      Out of memory
+     *     - ESP_OK                  Success or partial transfer on DMA timeout
+     *     - ESP_ERR_INVALID_ARG     Parameter error
+     *     - ESP_ERR_INVALID_STATE   Driver not running
+     *     - ESP_ERR_TIMEOUT         API-lock timeout
      */
     esp_err_t i2s_write_expand(i2s_port_t i2s_num,
                                const void *src,
@@ -311,3 +329,4 @@ extern "C"
 #ifdef __cplusplus
 }
 #endif
+

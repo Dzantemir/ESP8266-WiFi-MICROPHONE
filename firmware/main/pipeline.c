@@ -399,6 +399,13 @@ static void i2s_task_fn(void *arg)
                          (unsigned)timeout_count, (unsigned)ok_count);
             }
             xQueueSend(pcm_free_queue, &pcm, 0);
+            /* FIX: a timeout already blocked inside i2s_capture_read(), but a
+             * non-timeout error (e.g. ESP_ERR_INVALID_STATE) returns at once.
+             * With no delay this priority-4 task would spin forever, starve
+             * IDLE (task WDT reset) and the lower-priority ADPCM/TX tasks.
+             * One tick (10 ms) is enough to let them run. */
+            if (err != ESP_ERR_TIMEOUT)
+                vTaskDelay(1);
             continue;
         }
 
@@ -1173,6 +1180,20 @@ static esp_err_t pipeline_compute_frame_params(const device_config_t *cfg, uint3
         s_frame_ms = i2s_capture_compute_frame_ms_max(s_sample_rate, s_channels,
                                                       cfg->codec_mode, cfg->bits_per_sample,
                                                       max_frame_ms);
+    }
+
+    /* FIX (frame-geometry-floor): 0 = no geometry satisfies the DMA minimum
+     * within max_frame_ms (only possible at low sample rates when the bound
+     * is below the frame that carries DMA_MIN_SAMPLES samples). Refuse the
+     * start instead of passing an invalid samples_per_frame to
+     * i2s_capture_init(). */
+    if (s_frame_ms == 0)
+    {
+        ESP_LOGE(TAG, "no DMA-safe frame for rate=%u ch=%u codec=%s bits=%d max_frame_ms=%u",
+                 (unsigned)s_sample_rate, (unsigned)s_channels,
+                 cfg->codec_mode == CODEC_MODE_PCM ? "PCM" : "ADPCM",
+                 cfg->bits_per_sample, (unsigned)max_frame_ms);
+        return ESP_ERR_INVALID_STATE;
     }
     s_samples_per_frame = (int)(s_sample_rate * s_frame_ms / 1000);
 

@@ -86,6 +86,20 @@
 ' ---- Async log message (PostMessage from worker threads) ----
 %WM_APP_LOG       = %WM_USER + 600
 
+' ---- FeedWaveOut underrun semantics ----
+' 1 = count an underrun / pause the consumer only when the WaveOut queue is
+'     really empty (ring empty while WaveOut still plays is normal).
+' 0 = original behavior (any "ring < 1 frame" counts as underrun).
+%FEED_REAL_UNDERRUN_ONLY = 1
+
+' ---- Log textbox size limits (characters) ----
+' A multiline EDIT without EM_LIMITTEXT silently stops accepting text at 32767
+' chars, so the old "clear when > 32768" check never fired and the log froze.
+' LOG_MAX_CHARS is applied with EM_LIMITTEXT; when the text grows past
+' LOG_TRIM_CHARS the oldest half (whole lines) is removed.
+%LOG_MAX_CHARS    = 262144
+%LOG_TRIM_CHARS   = 200000
+
 ' ---- PCM Ring Buffer / Jitter depth (ms) / Adaptive ----
 ' Jitter depth is in milliseconds; bytesPerMs computed from WaveOut rate/channels/bits.
 ' Adaptive is GROW-ONLY (no shrink); ring drops oldest on overflow.
@@ -95,6 +109,13 @@
 %JITTER_ADAPT_MS   = 30000 ' Adaptive grow check interval (ms)
 %JITTER_UNDERRUN_THRESHOLD = 1  ' Underruns in interval to trigger grow
 %RING_CAP_BYTES    = 262144   ' 256 KB ring capacity (HeapAlloc'd per device)
+
+' Latency catch-up: if the ring ever holds more than this much audio (ms)
+' - e.g. a burst of packets that the AP / WiFi had queued while the link was bad -
+' the oldest audio is dropped down to the jitter target. Without it the ring
+' stays full (up to RING_CAP_BYTES = ~2.7 s) and the sound lags by seconds until
+' the stream is restarted. Never below 2x the adaptive ceiling. 0 = disabled.
+%LATENCY_CATCHUP_MS = 500
 
 ' ---- BWSOLA PLC (per Yeh et al. 2013) ----
 ' Bilateral Waveform Similarity Overlap-Add. Reconstructs lost packets using

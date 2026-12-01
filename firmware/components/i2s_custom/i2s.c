@@ -1,4 +1,4 @@
-// Copyright 2018-2025 Espressif Systems (Shanghai) PTE LTD
+﻿// Copyright 2018-2025 Espressif Systems (Shanghai) PTE LTD
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,7 +23,6 @@
 //   * tx_users/rx_users: reference count of tasks inside write/read
 //   * tx_waiters/rx_waiters: count of tasks blocked on DMA queue
 //   * life_refs:        lifetime reference count for public API calls
-//   * idle_evt:        event group used to wait for users to drain
 //   * NULL sentinel:   pushed into DMA queue to wake blocked waiters
 //
 // Fixed issues:
@@ -31,13 +30,14 @@
 //   * set_clk() allocates new queues before stopping and never uninstalls.
 //   * set_clk() preserves RUNNING/STOPPED state correctly.
 //   * Task-context drain checks actual EOF status flags.
-//   * Event queue is not deleted by uninstall.
+//   * Event queue is deleted by uninstall (driver-owned, as in original SDK).
 //   * ISR does not process EOF descriptors on DMA error.
 //   * ISR uses IRAM zero loop instead of memset().
 //
 // Additional fixes:
 //   * write/read hold the data mux for the whole copy loop — no race
-//     between concurrent writers/readers over curr_ptr.
+//     between concurrent writers/readers over curr_ptr. zero_dma_buffer()
+//     deliberately does not take the mux and may overlap data access.
 //   * set_clk() derives fifo_mod deterministically from (bits, channel)
 //     instead of +/-2 arithmetic on the live register (removes the
 //     uint32 underflow hazard and the dead ">5" clamps).
@@ -46,6 +46,29 @@
 //     vQueueDelete() on a caller-visible handle.
 //   * enable/disable_*_intr helpers no longer nest a redundant
 //     critical section (callers already hold one).
+//   * i2s_driver_uninstall(): state check, life_refs++ and the
+//     INSTALLING/RUNNING -> UNINSTALLING transition happen in ONE
+//     critical section (double-uninstall / use-after-free window closed).
+//   * Event queue has a single policy: created by install, deleted by
+//     uninstall (as in the original SDK). Install-failure paths rely on
+//     i2s_cleanup_on_install_fail() only — no duplicated vQueueDelete().
+//   * i2s_write/i2s_read/i2s_write_expand treat ticks_to_wait as a TOTAL
+//     budget (mux + every queue wait) and return ESP_ERR_INVALID_STATE
+//     when 0 bytes moved because the driver stopped underneath them.
+//   * i2s_write_expand() expands in 256-byte stack chunks; no heap
+//     allocation, so large inputs no longer fail with ESP_ERR_NO_MEM.
+//
+// Known limitations (inherited from the original SDK design, documented
+// rather than "fixed", because changing them is a behavioural break):
+//   * tx_desc_auto_clear zeroes an evicted TX buffer one DMA cycle late.
+//     Stop resets the TX software cursor; any incomplete write is abandoned
+//     and its bytes are not guaranteed to be submitted or replayed.
+//     If silence on underrun is critical, feed zero-filled buffers.
+//   * An I2S_EVENT_DMA_ERROR is reported, but drv_state stays RUNNING:
+//     the driver does not auto-stop on descriptor errors. Treat the
+//     event as "restart the stream" in the application.
+//   * DMA free-queue capacity is dma_buf_count - 1 on purpose: a full
+//     queue is how TX underrun (DMA outrunning the writer) is detected.
 // =============================================================================
 
 #include <stdio.h>
@@ -74,7 +97,6 @@
 #include "esp_attr.h"
 #include "esp_err.h"
 #include "esp_log.h"
-#include "esp_libc.h"
 #include "esp_heap_caps.h"
 
 #include "driver/i2s.h"
@@ -83,12 +105,19 @@
 
 static const char *I2S_TAG = "i2s";
 
-extern void rom_i2c_writeReg_Mask(uint8_t block,
-                                  uint8_t host_id,
-                                  uint8_t reg_add,
-                                  uint8_t msb,
-                                  uint8_t lsb,
-                                  uint8_t indata);
+extern void rom_i2c_writeReg_Mask(uint32_t block,
+                                  uint32_t host_id,
+                                  uint32_t reg_add,
+                                  uint32_t msb,
+                                  uint32_t lsb,
+                                  uint32_t indata);
+
+/* BBPLL block 0x67, host 4, register 4, bit 7: enable I2S audio-clock output.
+ * This field is an output-gate setting, not a BBPLL lock/running status bit. */
+#define I2S_BBPLL_BLOCK 0x67
+#define I2S_BBPLL_HOST_ID 4
+#define I2S_BBPLL_AUDIO_CLOCK_OUT_REG 4
+#define I2S_BBPLL_AUDIO_CLOCK_OUT_BIT 7
 
 #define I2S_MEMW() __asm__ __volatile__("memw" ::: "memory")
 
@@ -109,16 +138,32 @@ extern void rom_i2c_writeReg_Mask(uint8_t block,
 #define I2S_MAX_BUFFER_SIZE (4 * 1024 * 1024)
 #define I2S_BASE_CLK (2 * APB_CLK_FREQ)
 
+#ifndef I2S_24BIT_FRAME_BCK
+#define I2S_24BIT_FRAME_BCK 48
+#endif
+
 #define I2S_ENTER_CRITICAL() portENTER_CRITICAL()
 #define I2S_EXIT_CRITICAL() portEXIT_CRITICAL()
 
-/* Timeout for acquiring api_lock and for waiting active read/write to drain. */
+/* Control-lock acquisition and active-user drain are bounded separately. */
 #define I2S_API_LOCK_TIMEOUT_MS 2000
 #define I2S_DRAIN_TIMEOUT_MS 2000
 
-/* Event group bits set when tx_users / rx_users reach zero. */
-#define I2S_TX_IDLE_BIT (1 << 0)
-#define I2S_RX_IDLE_BIT (1 << 1)
+/* Single source of truth for the DMA buffer size limit (bytes).
+ * SLC descriptor datalen/blocksize are 12-bit fields, but the driver
+ * historically clamps to 4092 so the size stays a multiple of 4. */
+#define I2S_DMA_BUF_MAX_BYTES 4092
+#define I2S_PORT_VALID(port) (((int)(port) >= 0) && ((int)(port) < I2S_NUM_MAX))
+
+/* Chunk size (samples) for i2s_write_expand(): expand in small pieces
+ * instead of one huge heap allocation (ESP8266 heap is ~40 KB). */
+#define I2S_EXPAND_CHUNK_SAMPLES 64   /* 64 samples * 4 B = 256 B of stack */
+
+/* Locking invariant:
+ *   Data paths use tx/rx mux; state admission, user counts and waiter counts
+ *   are read/updated atomically in short critical sections. They never take
+ *   api_lock. Control operations serialize with api_lock and release it before
+ *   waiting for active users to drain. Do not introduce a reverse dependency. */
 
 typedef struct lldesc
 {
@@ -144,6 +189,15 @@ typedef struct
     lldesc_t **desc;
 } i2s_dma_t;
 
+/* Locking / state discipline (ESP8266 = single core):
+ *  - drv_state is written under api_lock by control operations, or in a short
+ *    critical section for install/uninstall publication. User admission and
+ *    count updates use the same critical-section protocol. Drain waits happen
+ *    with api_lock released.
+ *  - Data paths acquire tx/rx mux and never acquire api_lock. Control paths
+ *    may acquire api_lock and later a data mux, but only after active users
+ *    reach zero. Never acquire api_lock beneath a held data mux.
+ */
 typedef struct
 {
     i2s_port_t i2s_num;
@@ -151,10 +205,10 @@ typedef struct
     volatile i2s_drv_state_t drv_state;
 
     SemaphoreHandle_t api_lock;  /* serialises control operations */
-    EventGroupHandle_t idle_evt; /* TX/RX idle signalling */
+    volatile bool install_failed; /* failed install retained for safe uninstall */
 
-    volatile int tx_users; /* tasks inside i2s_write() */
-    volatile int rx_users; /* tasks inside i2s_read() */
+    volatile int tx_users; /* tasks inside TX API users, incl. write/zero */
+    volatile int rx_users; /* tasks inside RX API users, incl. read/zero */
 
     volatile int tx_waiters; /* tasks blocked on tx->queue */
     volatile int rx_waiters; /* tasks blocked on rx->queue */
@@ -162,7 +216,7 @@ typedef struct
     volatile int life_refs; /* public API calls holding this object alive */
 
     int queue_size;
-    QueueHandle_t i2s_queue; /* event queue — app-owned after uninstall */
+    QueueHandle_t i2s_queue; /* event queue — deleted by uninstall */
 
     int dma_buf_count;
     int dma_buf_len;
@@ -179,11 +233,14 @@ typedef struct
     bool tx_desc_auto_clear;
     i2s_channel_fmt_t channel_format;
 
-    slc_struct_t *dma;
+    volatile slc_struct_t *dma; /* SLC0 is volatile; keep the qualifier */
 } i2s_obj_t;
 
 static i2s_obj_t *p_i2s_obj[I2S_NUM_MAX] = {0};
 static i2s_struct_t *I2S[I2S_NUM_MAX] = {&I2S0};
+
+/* Type of the SLC int_st/int_clr bitfield union (typeof on a volatile lvalue would be volatile). */
+typedef __typeof__(((slc_struct_t *)0)->int_st) i2s_slc_int_st_t;
 
 /* Forward declarations. */
 static i2s_dma_t *i2s_dma_queue_create(int dma_buf_count,
@@ -197,7 +254,9 @@ static esp_err_t i2s_stop_internal(i2s_port_t i2s_num);
 
 static void i2s_drain_pending_descriptors_task(i2s_port_t i2s_num,
                                                bool tx_done,
-                                               bool rx_done);
+                                               bool rx_done,
+                                               uint32_t rx_eof_des_addr,
+                                               uint32_t tx_eof_des_addr);
 
 static esp_err_t i2s_param_config(i2s_port_t i2s_num,
                                   const i2s_config_t *i2s_config);
@@ -223,16 +282,17 @@ static esp_err_t i2s_write_core(i2s_obj_t *obj,
  *  Lifetime / user accounting helpers.
  * ======================================================================== */
 
-static i2s_obj_t *i2s_obj_acquire(i2s_port_t i2s_num)
+static i2s_obj_t *i2s_obj_acquire_internal(i2s_port_t i2s_num, bool allow_install_failed)
 {
-    if (i2s_num >= I2S_NUM_MAX)
+    if (!I2S_PORT_VALID(i2s_num))
         return NULL;
 
     i2s_obj_t *obj = NULL;
 
     I2S_ENTER_CRITICAL();
     if (p_i2s_obj[i2s_num] != NULL &&
-        p_i2s_obj[i2s_num]->drv_state != I2S_DRV_UNINSTALLING)
+        p_i2s_obj[i2s_num]->drv_state != I2S_DRV_UNINSTALLING &&
+        (allow_install_failed || !p_i2s_obj[i2s_num]->install_failed))
     {
         obj = p_i2s_obj[i2s_num];
         obj->life_refs++;
@@ -240,6 +300,11 @@ static i2s_obj_t *i2s_obj_acquire(i2s_port_t i2s_num)
     I2S_EXIT_CRITICAL();
 
     return obj;
+}
+
+static i2s_obj_t *i2s_obj_acquire(i2s_port_t i2s_num)
+{
+    return i2s_obj_acquire_internal(i2s_num, false);
 }
 
 static void i2s_obj_release(i2s_obj_t *obj)
@@ -253,80 +318,73 @@ static void i2s_obj_release(i2s_obj_t *obj)
     I2S_EXIT_CRITICAL();
 }
 
-static bool i2s_user_begin(i2s_obj_t *obj, bool is_tx)
+static TickType_t i2s_ticks_remaining(TickType_t start_tick, TickType_t budget)
 {
-    if (xSemaphoreTake(obj->api_lock, pdMS_TO_TICKS(I2S_API_LOCK_TIMEOUT_MS)) != pdTRUE)
-        return false;
+    if (budget == portMAX_DELAY)
+        return portMAX_DELAY;
+    TickType_t elapsed = xTaskGetTickCount() - start_tick;
+    return (elapsed >= budget) ? 0 : (budget - elapsed);
+}
 
-    if (obj->drv_state != I2S_DRV_RUNNING)
+static esp_err_t i2s_user_begin(i2s_obj_t *obj, bool is_tx)
+{
+    I2S_ENTER_CRITICAL();
+    if (obj->drv_state != I2S_DRV_RUNNING || obj->install_failed)
     {
-        xSemaphoreGive(obj->api_lock);
-        return false;
+        I2S_EXIT_CRITICAL();
+        return ESP_ERR_INVALID_STATE;
     }
 
     if (is_tx)
     {
-        if (obj->tx_users == 0)
-            xEventGroupClearBits(obj->idle_evt, I2S_TX_IDLE_BIT);
         obj->tx_users++;
     }
     else
     {
-        if (obj->rx_users == 0)
-            xEventGroupClearBits(obj->idle_evt, I2S_RX_IDLE_BIT);
         obj->rx_users++;
     }
+    I2S_EXIT_CRITICAL();
 
-    xSemaphoreGive(obj->api_lock);
-    return true;
+    return ESP_OK;
 }
 
 static void i2s_user_end(i2s_obj_t *obj, bool is_tx)
 {
-    xSemaphoreTake(obj->api_lock, portMAX_DELAY);
-
+    I2S_ENTER_CRITICAL();
     if (is_tx)
     {
         if (obj->tx_users > 0)
             obj->tx_users--;
-        if (obj->tx_users == 0)
-            xEventGroupSetBits(obj->idle_evt, I2S_TX_IDLE_BIT);
     }
-    else
+    else if (obj->rx_users > 0)
     {
-        if (obj->rx_users > 0)
-            obj->rx_users--;
-        if (obj->rx_users == 0)
-            xEventGroupSetBits(obj->idle_evt, I2S_RX_IDLE_BIT);
+        obj->rx_users--;
     }
-
-    xSemaphoreGive(obj->api_lock);
+    I2S_EXIT_CRITICAL();
 }
 
 static esp_err_t i2s_wait_dir_idle(i2s_obj_t *obj, bool is_tx)
 {
-    EventBits_t bit = is_tx ? I2S_TX_IDLE_BIT : I2S_RX_IDLE_BIT;
+    TickType_t start_tick = xTaskGetTickCount();
+    const TickType_t limit_ticks = pdMS_TO_TICKS(I2S_DRAIN_TIMEOUT_MS);
 
-    xSemaphoreTake(obj->api_lock, portMAX_DELAY);
-    int users = is_tx ? obj->tx_users : obj->rx_users;
-    if (users == 0)
-        xEventGroupSetBits(obj->idle_evt, bit);
-    else
-        xEventGroupClearBits(obj->idle_evt, bit);
-    xSemaphoreGive(obj->api_lock);
-
-    if (users == 0)
-        return ESP_OK;
-
-    EventBits_t bits = xEventGroupWaitBits(obj->idle_evt, bit, pdTRUE, pdTRUE,
-                                           pdMS_TO_TICKS(I2S_DRAIN_TIMEOUT_MS));
-    if ((bits & bit) == 0)
+    for (;;)
     {
-        ESP_LOGE(I2S_TAG, "timeout waiting for %s users to drain",
-                 is_tx ? "tx" : "rx");
-        return ESP_ERR_TIMEOUT;
+        int users;
+        I2S_ENTER_CRITICAL();
+        users = is_tx ? obj->tx_users : obj->rx_users;
+        I2S_EXIT_CRITICAL();
+
+        if (users == 0)
+            return ESP_OK;
+        if ((xTaskGetTickCount() - start_tick) >= limit_ticks)
+        {
+            ESP_LOGE(I2S_TAG, "timeout waiting for %s users to drain",
+                     is_tx ? "tx" : "rx");
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(1);
     }
-    return ESP_OK;
 }
 
 static esp_err_t i2s_wait_tx_rx_idle(i2s_obj_t *obj)
@@ -345,10 +403,8 @@ static esp_err_t i2s_wait_tx_rx_idle(i2s_obj_t *obj)
     return ESP_OK;
 }
 
-/* Cyclically push NULL sentinels until the waiter count drops to zero.
- * More robust than one-shot snapshot-based sending: handles the case where
- * a task increments tx_waiters/rx_waiters but hasn't yet blocked on
- * xQueueReceive(). Returns ESP_ERR_TIMEOUT if waiters don't drain in time. */
+/* Wake a blocked DMA-queue waiter without evicting real buffer pointers.
+ * Returns ESP_ERR_TIMEOUT if the waiter or API lock does not drain in time. */
 static esp_err_t i2s_wake_dir_waiters(i2s_obj_t *obj, bool is_tx, QueueHandle_t q)
 {
     volatile int *waiters = is_tx ? &obj->tx_waiters : &obj->rx_waiters;
@@ -358,33 +414,90 @@ static esp_err_t i2s_wake_dir_waiters(i2s_obj_t *obj, bool is_tx, QueueHandle_t 
         return ESP_OK;
     }
 
-    for (int t = 0; t < I2S_DRAIN_TIMEOUT_MS; t++)
+    /* NOTE: timeout is measured in ticks, not loop iterations.
+     * pdMS_TO_TICKS(1) == 0 at the default 100 Hz tick rate, so
+     * vTaskDelay(pdMS_TO_TICKS(1)) would be a bare yield and the
+     * 2000-iteration loop would spin for milliseconds instead of
+     * 2 seconds (and starve lower-priority waiters). Always delay
+     * at least one tick. */
+    TickType_t start_tick = xTaskGetTickCount();
+    const TickType_t limit_ticks = pdMS_TO_TICKS(I2S_DRAIN_TIMEOUT_MS);
+    bool wake_token_attempted = false;
+
+    while ((xTaskGetTickCount() - start_tick) < limit_ticks)
     {
         int w;
 
-        xSemaphoreTake(obj->api_lock, portMAX_DELAY);
+        I2S_ENTER_CRITICAL();
         w = *waiters;
-        xSemaphoreGive(obj->api_lock);
+        I2S_EXIT_CRITICAL();
 
         if (w == 0)
         {
             return ESP_OK;
         }
 
-        for (int i = 0; i < w; i++)
+        /* The direction data mutex permits at most one task to be blocked
+         * in the DMA queue at a time. Send at most one token: repeating the
+         * send while a waiter is merely slow to run can leave stale NULLs in
+         * the queue after a failed stop/uninstall rollback. A real queued
+         * buffer already suffices to wake the waiter. */
+        if (!wake_token_attempted)
         {
-            void *sentinel = NULL;
-            /* FIX: Do NOT evict real DMA buffers. If the queue is full,
-             * the sentinel is simply dropped. Any blocked task waking up 
-             * on a real buffer will check drv_state, see it is no longer 
-             * RUNNING, and safely abort. This prevents DMA pool corruption. */
-            xQueueSend(q, &sentinel, 0);
+            wake_token_attempted = true;
+            if (uxQueueMessagesWaiting(q) == 0)
+            {
+                void *sentinel = NULL;
+                (void)xQueueSend(q, &sentinel, 0);
+            }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(1));
+        vTaskDelay(1);
     }
 
     return ESP_ERR_TIMEOUT;
+}
+
+/* Filter NULL wake tokens on rollback while a transitional state still
+ * rejects new users. The helper proceeds only if the direction has no active
+ * users and it can take the data mux. restore_intr is derived from the
+ * pre-transition state: RUNNING implies this driver had SLC unmasked, while
+ * STOPPED implies it was masked. */
+static void i2s_clean_sentinels_if_idle(i2s_obj_t *obj, bool is_tx, bool restore_intr)
+{
+    if (obj == NULL)
+        return;
+
+    int users;
+    i2s_dma_t *dma;
+    I2S_ENTER_CRITICAL();
+    users = is_tx ? obj->tx_users : obj->rx_users;
+    dma = is_tx ? obj->tx : obj->rx;
+    I2S_EXIT_CRITICAL();
+
+    if (users != 0 || dma == NULL || dma->queue == NULL || dma->mux == NULL)
+        return;
+    if (xSemaphoreTake(dma->mux, 0) != pdTRUE)
+        return;
+
+    /* The queue capacity is dma_buf_count - 1 (at most 127). Since the
+     * transitional state blocks new users and the data mux is held, rotate
+     * the original number of entries in-place. Removing NULLs and appending
+     * real pointers preserves their order without a large stack buffer. */
+    dma_intr_disable();
+    UBaseType_t count = uxQueueMessagesWaiting(dma->queue);
+    for (UBaseType_t i = 0; i < count; ++i)
+    {
+        void *item = NULL;
+        if (xQueueReceive(dma->queue, &item, 0) != pdPASS)
+            break;
+        if (item != NULL)
+            (void)xQueueSend(dma->queue, &item, 0);
+    }
+
+    if (restore_intr)
+        dma_intr_enable();
+    xSemaphoreGive(dma->mux);
 }
 
 /* ===========================================================================
@@ -393,8 +506,13 @@ static esp_err_t i2s_wake_dir_waiters(i2s_obj_t *obj, bool is_tx, QueueHandle_t 
 
 static esp_err_t i2s_reset_fifo(i2s_port_t i2s_num)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    if (!I2S_PORT_VALID(i2s_num))
+        return ESP_ERR_INVALID_ARG;
 
+    /* NOTE: i2s_start_internal() already holds a critical section when
+     * calling this helper, so this is a nested ENTER. That matches the
+     * original SDK (i2s_start -> i2s_reset_fifo / enable_*_intr) and is
+     * safe on ESP8266 RTOS SDK. */
     I2S_ENTER_CRITICAL();
     I2S[i2s_num]->conf.rx_fifo_reset = 1;
     I2S[i2s_num]->conf.rx_fifo_reset = 0;
@@ -407,8 +525,10 @@ static esp_err_t i2s_reset_fifo(i2s_port_t i2s_num)
 
 static esp_err_t i2s_enable_rx_intr(i2s_port_t i2s_num)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
-    I2S_CHECK(p_i2s_obj[i2s_num], "i2s not installed yet", ESP_FAIL);
+    if (!I2S_PORT_VALID(i2s_num))
+        return ESP_ERR_INVALID_ARG;
+    if (p_i2s_obj[i2s_num] == NULL)
+        return ESP_FAIL;
 
     /* Called only from i2s_start_internal(), which already holds
      * a critical section — no nested lock needed here. */
@@ -420,8 +540,10 @@ static esp_err_t i2s_enable_rx_intr(i2s_port_t i2s_num)
 
 static esp_err_t i2s_disable_rx_intr(i2s_port_t i2s_num)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
-    I2S_CHECK(p_i2s_obj[i2s_num], "i2s not installed yet", ESP_FAIL);
+    if (!I2S_PORT_VALID(i2s_num))
+        return ESP_ERR_INVALID_ARG;
+    if (p_i2s_obj[i2s_num] == NULL)
+        return ESP_FAIL;
 
     /* Called only from i2s_stop_internal(), which already holds
      * a critical section — no nested lock needed here. */
@@ -433,8 +555,10 @@ static esp_err_t i2s_disable_rx_intr(i2s_port_t i2s_num)
 
 static esp_err_t i2s_disable_tx_intr(i2s_port_t i2s_num)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
-    I2S_CHECK(p_i2s_obj[i2s_num], "i2s not installed yet", ESP_FAIL);
+    if (!I2S_PORT_VALID(i2s_num))
+        return ESP_ERR_INVALID_ARG;
+    if (p_i2s_obj[i2s_num] == NULL)
+        return ESP_FAIL;
 
     /* Called only from i2s_stop_internal(), which already holds
      * a critical section — no nested lock needed here. */
@@ -446,8 +570,10 @@ static esp_err_t i2s_disable_tx_intr(i2s_port_t i2s_num)
 
 static esp_err_t i2s_enable_tx_intr(i2s_port_t i2s_num)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
-    I2S_CHECK(p_i2s_obj[i2s_num], "i2s not installed yet", ESP_FAIL);
+    if (!I2S_PORT_VALID(i2s_num))
+        return ESP_ERR_INVALID_ARG;
+    if (p_i2s_obj[i2s_num] == NULL)
+        return ESP_FAIL;
 
     /* Called only from i2s_start_internal(), which already holds
      * a critical section — no nested lock needed here. */
@@ -463,7 +589,7 @@ static esp_err_t i2s_enable_tx_intr(i2s_port_t i2s_num)
 
 static void IRAM_ATTR i2s_zero_buffer_iram(void *buf, size_t len)
 {
-    uint32_t *p = (uint32_t *)buf;
+    volatile uint32_t *p = (volatile uint32_t *)buf;
     size_t words = len / 4;
 
     for (size_t i = 0; i < words; i++)
@@ -475,7 +601,7 @@ static void IRAM_ATTR i2s_zero_buffer_iram(void *buf, size_t len)
 static void IRAM_ATTR i2s_intr_handler_default(void *arg)
 {
     i2s_obj_t *p_i2s = (i2s_obj_t *)arg;
-    slc_struct_t *dma_reg = p_i2s->dma;
+    volatile slc_struct_t *dma_reg = p_i2s->dma;
 
     i2s_event_t i2s_event = {0};
     void *discarded_buf = NULL;
@@ -484,7 +610,7 @@ static void IRAM_ATTR i2s_intr_handler_default(void *arg)
     BaseType_t high_priority_task_awoken = pdFALSE;
     lldesc_t *finish_desc;
 
-    typeof(dma_reg->int_st) int_st_snap;
+    i2s_slc_int_st_t int_st_snap;
     int_st_snap.val = dma_reg->int_st.val;
 
     uint32_t rx_eof_des_addr_snap = dma_reg->rx_eof_des_addr;
@@ -506,12 +632,24 @@ static void IRAM_ATTR i2s_intr_handler_default(void *arg)
             xQueueSendFromISR(p_i2s->i2s_queue, (void *)&i2s_event, &high_priority_task_awoken);
         }
 
+        /* Clear ONLY the error bits before yielding so the SLC line is
+         * deasserted even if the yield switches context immediately.
+         * EOF bits (rx_eof / tx_suc_eof) stay pending and are handled by the
+         * next ISR run. Clearing them here dropped the finished descriptor:
+         * for RX its owner bit was never set back to 1, so DMA hit it again
+         * on the next lap (another dscr_err) and that buffer was lost every
+         * lap; for TX the buffer never returned to the free queue. */
+        i2s_slc_int_st_t err_clr;
+        err_clr.val = 0;
+        err_clr.tx_dscr_err = 1;
+        err_clr.rx_dscr_err = 1;
+        dma_reg->int_clr.val = err_clr.val;
+        I2S_MEMW();
+
         if (high_priority_task_awoken == pdTRUE)
         {
             portYIELD_FROM_ISR();
         }
-
-        dma_reg->int_clr.val = int_st_snap.val;
         return;
     }
 
@@ -598,19 +736,25 @@ static void IRAM_ATTR i2s_intr_handler_default(void *arg)
         }
     }
 
+    /* Clear the interrupt before yielding (see above). */
+    dma_reg->int_clr.val = int_st_snap.val;
+    I2S_MEMW();
+
     if (high_priority_task_awoken == pdTRUE)
     {
         portYIELD_FROM_ISR();
     }
-
-    dma_reg->int_clr.val = int_st_snap.val;
 }
 
 /* ===========================================================================
  *  Task-context drain
  * ======================================================================== */
 
-static void i2s_drain_pending_descriptors_task(i2s_port_t i2s_num, bool tx_done, bool rx_done)
+static void i2s_drain_pending_descriptors_task(i2s_port_t i2s_num,
+                                                bool tx_done,
+                                                bool rx_done,
+                                                uint32_t rx_eof_des_addr,
+                                                uint32_t tx_eof_des_addr)
 {
     i2s_obj_t *obj = p_i2s_obj[i2s_num];
 
@@ -620,7 +764,7 @@ static void i2s_drain_pending_descriptors_task(i2s_port_t i2s_num, bool tx_done,
     /* TX side: DMA rx_eof means a TX buffer finished transmitting. */
     if (tx_done && (obj->mode & I2S_MODE_TX) && obj->tx)
     {
-        lldesc_t *finish_desc = (lldesc_t *)obj->dma->rx_eof_des_addr;
+        lldesc_t *finish_desc = (lldesc_t *)rx_eof_des_addr;
 
         if (finish_desc != NULL && finish_desc->buf_ptr != NULL)
         {
@@ -646,7 +790,7 @@ static void i2s_drain_pending_descriptors_task(i2s_port_t i2s_num, bool tx_done,
     /* RX side: DMA tx_suc_eof means an RX buffer finished receiving. */
     if (rx_done && (obj->mode & I2S_MODE_RX) && obj->rx)
     {
-        lldesc_t *finish_desc = (lldesc_t *)obj->dma->tx_eof_des_addr;
+        lldesc_t *finish_desc = (lldesc_t *)tx_eof_des_addr;
 
         if (finish_desc != NULL && finish_desc->buf_ptr != NULL)
         {
@@ -729,9 +873,11 @@ static i2s_dma_t *i2s_dma_queue_create(int dma_buf_count,
 
     if (sample_size <= 0 ||
         dma_buf_count < 2 ||
+        dma_buf_count > 128 ||
         dma_buf_len <= 0 ||
         buf_bytes <= 0 ||
-        buf_bytes > 4095)
+        buf_bytes > I2S_DMA_BUF_MAX_BYTES ||
+        (buf_bytes % 4) != 0)
     {
         ESP_LOGE(I2S_TAG,
                  "Invalid DMA queue geometry: sample_size=%d, dma_buf_count=%d, dma_buf_len=%d, buf_bytes=%d",
@@ -922,12 +1068,13 @@ static i2s_dma_t *i2s_dma_queue_create(int dma_buf_count,
 
 static esp_err_t i2s_start_internal(i2s_port_t i2s_num)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
     I2S_CHECK(p_i2s_obj[i2s_num], "i2s not installed yet", ESP_FAIL);
 
     i2s_obj_t *obj = p_i2s_obj[i2s_num];
 
-    /* Cold-start: reset queues + read/write cursors under data mutex. */
+    /* Initial start and explicit restart flush old queue entries and reset
+     * cursors under the data mutex; queued RX frames are intentionally lost. */
     if (obj->tx)
     {
         xSemaphoreTake(obj->tx->mux, portMAX_DELAY);
@@ -1032,12 +1179,14 @@ static esp_err_t i2s_start_internal(i2s_port_t i2s_num)
 
 static esp_err_t i2s_stop_internal(i2s_port_t i2s_num)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
     I2S_CHECK(p_i2s_obj[i2s_num], "i2s not installed yet", ESP_FAIL);
 
     i2s_obj_t *obj = p_i2s_obj[i2s_num];
 
     uint32_t int_st_snap_val;
+    uint32_t rx_eof_des_addr_snap;
+    uint32_t tx_eof_des_addr_snap;
     bool tx_done = false; /* DMA rx_eof: TX buffer finished */
     bool rx_done = false; /* DMA tx_suc_eof: RX buffer finished */
 
@@ -1062,10 +1211,22 @@ static esp_err_t i2s_stop_internal(i2s_port_t i2s_num)
      * Use the snapshot for ALL subsequent checks — do NOT re-read the register.
      * Per slc_struct.h: rx_eof = bit 17, tx_suc_eof = bit 15. */
     int_st_snap_val = obj->dma->int_st.val;
-    typeof(obj->dma->int_st) int_st_snap;
+    rx_eof_des_addr_snap = obj->dma->rx_eof_des_addr;
+    tx_eof_des_addr_snap = obj->dma->tx_eof_des_addr;
+    i2s_slc_int_st_t int_st_snap;
     int_st_snap.val = int_st_snap_val;
-    tx_done = int_st_snap.rx_eof ? true : false;
-    rx_done = int_st_snap.tx_suc_eof ? true : false;
+    /* Do not trust EOF descriptor addresses when a descriptor error
+     * is pending (same rule as in the ISR): the address may be stale. */
+    if (int_st_snap.tx_dscr_err || int_st_snap.rx_dscr_err)
+    {
+        tx_done = false;
+        rx_done = false;
+    }
+    else
+    {
+        tx_done = int_st_snap.rx_eof ? true : false;
+        rx_done = int_st_snap.tx_suc_eof ? true : false;
+    }
 
     /* Disable interrupt sources. */
     if (obj->mode & I2S_MODE_TX)
@@ -1081,7 +1242,8 @@ static esp_err_t i2s_stop_internal(i2s_port_t i2s_num)
     I2S_EXIT_CRITICAL();
 
     /* Task-context drain — regular queue API, not FromISR. */
-    i2s_drain_pending_descriptors_task(i2s_num, tx_done, rx_done);
+    i2s_drain_pending_descriptors_task(i2s_num, tx_done, rx_done,
+                                       rx_eof_des_addr_snap, tx_eof_des_addr_snap);
 
     I2S_ENTER_CRITICAL();
     obj->dma->int_clr.val = int_st_snap_val;
@@ -1092,6 +1254,8 @@ static esp_err_t i2s_stop_internal(i2s_port_t i2s_num)
     if (obj->tx)
     {
         xSemaphoreTake(obj->tx->mux, portMAX_DELAY);
+        /* Stop abandons the incomplete TX software cursor. The partial write
+         * is not guaranteed to be submitted or replayed after restart. */
         obj->tx->curr_ptr = NULL;
         obj->tx->rw_pos = 0;
         xSemaphoreGive(obj->tx->mux);
@@ -1114,7 +1278,7 @@ static esp_err_t i2s_stop_internal(i2s_port_t i2s_num)
 
 esp_err_t i2s_start(i2s_port_t i2s_num)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
     i2s_obj_t *obj = i2s_obj_acquire(i2s_num);
     I2S_CHECK(obj, "i2s not installed or being uninstalled", ESP_ERR_INVALID_STATE);
 
@@ -1125,7 +1289,37 @@ esp_err_t i2s_start(i2s_port_t i2s_num)
         return ESP_ERR_TIMEOUT;
     }
 
-    if (obj->drv_state != I2S_DRV_STOPPED)
+    if (obj->drv_state == I2S_DRV_RUNNING)
+    {
+        xSemaphoreGive(obj->api_lock);
+        i2s_obj_release(obj);
+        return ESP_OK;
+    }
+    if (obj->drv_state != I2S_DRV_STOPPED || obj->install_failed)
+    {
+        xSemaphoreGive(obj->api_lock);
+        i2s_obj_release(obj);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* zero_dma_buffer() is permitted while STOPPED and pins queues with
+     * user counters. Reserve the transition so no new zero call can enter,
+     * then drain those users before start_internal resets queue/cursor state. */
+    obj->drv_state = I2S_DRV_RECONFIGURING;
+    xSemaphoreGive(obj->api_lock);
+
+    esp_err_t drain_err = i2s_wait_tx_rx_idle(obj);
+    if (drain_err != ESP_OK)
+    {
+        xSemaphoreTake(obj->api_lock, portMAX_DELAY);
+        obj->drv_state = I2S_DRV_STOPPED;
+        xSemaphoreGive(obj->api_lock);
+        i2s_obj_release(obj);
+        return drain_err;
+    }
+
+    xSemaphoreTake(obj->api_lock, portMAX_DELAY);
+    if (obj->drv_state != I2S_DRV_RECONFIGURING)
     {
         xSemaphoreGive(obj->api_lock);
         i2s_obj_release(obj);
@@ -1133,21 +1327,27 @@ esp_err_t i2s_start(i2s_port_t i2s_num)
     }
 
     esp_err_t ret = i2s_start_internal(i2s_num);
-
     if (ret == ESP_OK)
+    {
         obj->drv_state = I2S_DRV_RUNNING;
+    }
     else
-        obj->drv_state = I2S_DRV_STOPPED;
+    {
+        /* Try to restore a known stopped hardware state before advertising it. */
+        esp_err_t stop_err = i2s_stop_internal(i2s_num);
+        obj->drv_state = (stop_err == ESP_OK) ? I2S_DRV_STOPPED : I2S_DRV_RUNNING;
+        if (stop_err != ESP_OK)
+            ESP_LOGE(I2S_TAG, "i2s_start: failed to roll back partially started hardware");
+    }
 
     xSemaphoreGive(obj->api_lock);
     i2s_obj_release(obj);
-
     return ret;
 }
 
 esp_err_t i2s_stop(i2s_port_t i2s_num)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
     i2s_obj_t *obj = i2s_obj_acquire(i2s_num);
     I2S_CHECK(obj, "i2s not installed or being uninstalled", ESP_ERR_INVALID_STATE);
 
@@ -1158,12 +1358,20 @@ esp_err_t i2s_stop(i2s_port_t i2s_num)
         return ESP_ERR_TIMEOUT;
     }
 
-    if (obj->drv_state != I2S_DRV_RUNNING)
+    if (obj->drv_state == I2S_DRV_STOPPED)
     {
         xSemaphoreGive(obj->api_lock);
-        /* Already stopped / not running — not an error. */
         i2s_obj_release(obj);
         return ESP_OK;
+    }
+
+    if (obj->drv_state != I2S_DRV_RUNNING)
+    {
+        /* STOPPING / RECONFIGURING / INSTALLING / UNINSTALLING:
+         * the driver is not stopped yet, so ESP_OK would lie. */
+        xSemaphoreGive(obj->api_lock);
+        i2s_obj_release(obj);
+        return ESP_ERR_INVALID_STATE;
     }
 
     obj->drv_state = I2S_DRV_STOPPING;
@@ -1188,6 +1396,8 @@ esp_err_t i2s_stop(i2s_port_t i2s_num)
     if (drain_err != ESP_OK)
     {
         ESP_LOGE(I2S_TAG, "i2s_stop: drain timeout, aborting stop to prevent corruption");
+        i2s_clean_sentinels_if_idle(obj, true, true);
+        i2s_clean_sentinels_if_idle(obj, false, true);
         xSemaphoreTake(obj->api_lock, portMAX_DELAY);
         obj->drv_state = I2S_DRV_RUNNING;
         xSemaphoreGive(obj->api_lock);
@@ -1196,7 +1406,7 @@ esp_err_t i2s_stop(i2s_port_t i2s_num)
     }
     xSemaphoreTake(obj->api_lock, portMAX_DELAY);
     esp_err_t ret = i2s_stop_internal(i2s_num);
-    obj->drv_state = I2S_DRV_STOPPED;
+    obj->drv_state = (ret == ESP_OK) ? I2S_DRV_STOPPED : I2S_DRV_RUNNING;
     xSemaphoreGive(obj->api_lock);
     i2s_obj_release(obj);
     return ret;
@@ -1208,7 +1418,7 @@ esp_err_t i2s_stop(i2s_port_t i2s_num)
 
 esp_err_t i2s_set_pin(i2s_port_t i2s_num, const i2s_pin_config_t *pin)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
     I2S_CHECK(pin, "param null", ESP_ERR_INVALID_ARG);
 
     if (pin->bck_o_en > 0)
@@ -1250,15 +1460,21 @@ esp_err_t i2s_set_pin(i2s_port_t i2s_num, const i2s_pin_config_t *pin)
 
 static esp_err_t i2s_set_rate(i2s_port_t i2s_num, uint32_t rate, int bits_per_sample)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
     I2S_CHECK(p_i2s_obj[i2s_num], "i2s not installed yet", ESP_FAIL);
     I2S_CHECK((rate > 0), "rate must be > 0", ESP_ERR_INVALID_ARG);
 
     uint8_t bck_div = 1;
     uint8_t mclk_div = 1;
 
+    /* BCK cycles per frame. bits_mod is written as (bits & 0xF): 16 -> 0,
+     * 24 -> 8, i.e. the channel slot is `bits` BCK long, so a stereo frame is
+     * 2*bits BCK: 32 for 16-bit, 48 for 24-bit. The stock SDK divides by 32
+     * for both, which makes the real 24-bit sample rate 2/3 of the requested
+     * one. Override with -DI2S_24BIT_FRAME_BCK=32 to get the SDK behaviour. */
     float scaled_base_freq =
-        (float)I2S_BASE_CLK / (bits_per_sample == I2S_BITS_PER_SAMPLE_16BIT ? 32.0f : 48.0f);
+        (float)I2S_BASE_CLK /
+        (bits_per_sample == I2S_BITS_PER_SAMPLE_16BIT ? 32.0f : (float)I2S_24BIT_FRAME_BCK);
 
     float delta_best = FLT_MAX;
 
@@ -1362,8 +1578,15 @@ static esp_err_t i2s_set_clk_internal(i2s_obj_t *obj,
     if (need_rebuild)
     {
         new_dma_buf_len = obj->dma_buf_len_orig;
-        if (new_dma_buf_len * new_sample_size > 4092)
-            new_dma_buf_len = 4092 / new_sample_size;
+        if (new_dma_buf_len * new_sample_size > I2S_DMA_BUF_MAX_BYTES)
+        {
+            ESP_LOGW(I2S_TAG,
+                     "dma_buf_len %d clamped to %d (max %d bytes per buffer)",
+                     new_dma_buf_len,
+                     I2S_DMA_BUF_MAX_BYTES / new_sample_size,
+                     I2S_DMA_BUF_MAX_BYTES);
+            new_dma_buf_len = I2S_DMA_BUF_MAX_BYTES / new_sample_size;
+        }
     }
 
     int buf_size_chk = new_dma_buf_len * new_sample_size;
@@ -1434,6 +1657,8 @@ static esp_err_t i2s_set_clk_internal(i2s_obj_t *obj,
     if (drain_err != ESP_OK)
     {
         ESP_LOGE(I2S_TAG, "i2s_set_clk: drain timeout, aborting reconfiguration");
+        i2s_clean_sentinels_if_idle(obj, true, prev_state == I2S_DRV_RUNNING);
+        i2s_clean_sentinels_if_idle(obj, false, prev_state == I2S_DRV_RUNNING);
         if (new_tx)
             i2s_destroy_dma_queue(new_tx);
         if (new_rx)
@@ -1444,6 +1669,9 @@ static esp_err_t i2s_set_clk_internal(i2s_obj_t *obj,
         return drain_err;
     }
 
+    /* No users remain. Reacquire the control lock and serialize all hardware,
+     * queue-pointer and format changes through the final state publication. */
+    xSemaphoreTake(obj->api_lock, portMAX_DELAY);
     (void)i2s_stop_internal(obj->i2s_num);
 
     if (obj->tx)
@@ -1472,10 +1700,29 @@ static esp_err_t i2s_set_clk_internal(i2s_obj_t *obj,
             i2s_destroy_dma_queue(new_tx);
         if (new_rx)
             i2s_destroy_dma_queue(new_rx);
+        esp_err_t restart_err = ESP_OK;
         if (prev_state == I2S_DRV_RUNNING)
-            (void)i2s_start_internal(obj->i2s_num);
-        xSemaphoreTake(obj->api_lock, portMAX_DELAY);
-        obj->drv_state = prev_state;
+            restart_err = i2s_start_internal(obj->i2s_num);
+        if (prev_state == I2S_DRV_RUNNING && restart_err != ESP_OK)
+        {
+            /* A failed restart may have partially enabled DMA. Roll it back
+             * before publishing STOPPED; if rollback also fails, retain the
+             * conservative RUNNING state so callers do not assume quiescence. */
+            esp_err_t rollback_err = i2s_stop_internal(obj->i2s_num);
+            obj->drv_state = (rollback_err == ESP_OK) ? I2S_DRV_STOPPED
+                                                       : I2S_DRV_RUNNING;
+        }
+        else if (prev_state == I2S_DRV_INSTALLING)
+        {
+            /* Failed-install cleanup owns the next transition. */
+            obj->drv_state = I2S_DRV_INSTALLING;
+        }
+        else
+        {
+            obj->drv_state = (prev_state == I2S_DRV_RUNNING)
+                                 ? I2S_DRV_RUNNING
+                                 : I2S_DRV_STOPPED;
+        }
         xSemaphoreGive(obj->api_lock);
         return rate_err;
     }
@@ -1485,8 +1732,9 @@ static esp_err_t i2s_set_clk_internal(i2s_obj_t *obj,
     {
         if (ch == I2S_CHANNEL_STEREO && cf >= I2S_CHANNEL_FMT_ONLY_RIGHT)
         {
-            cf = (cf == I2S_CHANNEL_FMT_ONLY_LEFT) ? I2S_CHANNEL_FMT_ALL_LEFT
-                                                   : I2S_CHANNEL_FMT_ALL_RIGHT;
+            /* Mono-only formats have no remembered stereo partner. Restore
+             * ordinary RIGHT_LEFT stereo rather than duplicating one channel. */
+            cf = I2S_CHANNEL_FMT_RIGHT_LEFT;
             obj->channel_format = cf;
         }
         else if (ch == I2S_CHANNEL_MONO && cf < I2S_CHANNEL_FMT_ONLY_RIGHT)
@@ -1552,13 +1800,28 @@ static esp_err_t i2s_set_clk_internal(i2s_obj_t *obj,
     if (prev_state == I2S_DRV_RUNNING)
         start_err = i2s_start_internal(obj->i2s_num);
 
-    xSemaphoreTake(obj->api_lock, portMAX_DELAY);
     if (prev_state == I2S_DRV_RUNNING && start_err == ESP_OK)
+    {
         obj->drv_state = I2S_DRV_RUNNING;
+    }
+    else if (prev_state == I2S_DRV_RUNNING)
+    {
+        /* Do not claim STOPPED after a partial hardware start unless the
+         * best-effort rollback confirms that DMA was halted. */
+        esp_err_t rollback_err = i2s_stop_internal(obj->i2s_num);
+        obj->drv_state = (rollback_err == ESP_OK) ? I2S_DRV_STOPPED
+                                                   : I2S_DRV_RUNNING;
+        if (rollback_err != ESP_OK)
+            ESP_LOGE(I2S_TAG, "i2s_set_clk: failed to roll back partial restart");
+    }
     else if (prev_state == I2S_DRV_INSTALLING)
+    {
         obj->drv_state = I2S_DRV_INSTALLING;
+    }
     else
+    {
         obj->drv_state = I2S_DRV_STOPPED;
+    }
     xSemaphoreGive(obj->api_lock);
 
     return start_err;
@@ -1569,7 +1832,7 @@ esp_err_t i2s_set_clk(i2s_port_t i2s_num,
                       i2s_bits_per_sample_t bits,
                       i2s_channel_t ch)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
     i2s_obj_t *obj = i2s_obj_acquire(i2s_num);
     I2S_CHECK(obj, "i2s not installed or being uninstalled", ESP_ERR_INVALID_STATE);
     esp_err_t ret = i2s_set_clk_internal(obj, rate, bits, ch, false, false);
@@ -1579,7 +1842,7 @@ esp_err_t i2s_set_clk(i2s_port_t i2s_num,
 
 esp_err_t i2s_set_sample_rates(i2s_port_t i2s_num, uint32_t rate)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
     i2s_obj_t *obj = i2s_obj_acquire(i2s_num);
     I2S_CHECK(obj, "i2s not installed or being uninstalled", ESP_ERR_INVALID_STATE);
     esp_err_t ret = i2s_set_clk_internal(obj, rate, 0, 0, true, false);
@@ -1593,7 +1856,7 @@ esp_err_t i2s_set_sample_rates(i2s_port_t i2s_num, uint32_t rate)
 
 static esp_err_t i2s_param_config(i2s_port_t i2s_num, const i2s_config_t *i2s_config)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
     I2S_CHECK(p_i2s_obj[i2s_num], "i2s not installed yet", ESP_FAIL);
     I2S_CHECK((i2s_config), "param null", ESP_ERR_INVALID_ARG);
 
@@ -1720,116 +1983,144 @@ static esp_err_t i2s_param_config(i2s_port_t i2s_num, const i2s_config_t *i2s_co
 
 esp_err_t i2s_zero_dma_buffer(i2s_port_t i2s_num)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
     i2s_obj_t *obj = i2s_obj_acquire(i2s_num);
     I2S_CHECK(obj, "i2s not installed or being uninstalled", ESP_ERR_INVALID_STATE);
 
-    if (xSemaphoreTake(obj->api_lock, pdMS_TO_TICKS(I2S_API_LOCK_TIMEOUT_MS)) != pdTRUE)
+    /* Non-destructive, as in the original SDK: just zero the DMA buffers.
+     * Do NOT stop the driver, reset queues or wake writers/readers.
+     *
+     * Concurrency: increment user counters atomically (also permitted in
+     * STOPPED, matching the original API). These references prevent stop,
+     * set_clk and uninstall from freeing/swapping the queues during memset.
+     * Deliberately do not take the data mux: zeroing may overlap a copy/DMA
+     * cycle, but must not block behind a writer waiting for DMA space. */
+    I2S_ENTER_CRITICAL();
+    if ((obj->drv_state != I2S_DRV_RUNNING && obj->drv_state != I2S_DRV_STOPPED) ||
+        obj->install_failed)
     {
-        ESP_LOGE(I2S_TAG, "zero_dma_buffer: api_lock busy");
-        i2s_obj_release(obj);
-        return ESP_ERR_TIMEOUT;
-    }
-
-    if (obj->drv_state != I2S_DRV_RUNNING && obj->drv_state != I2S_DRV_STOPPED)
-    {
-        xSemaphoreGive(obj->api_lock);
+        I2S_EXIT_CRITICAL();
         i2s_obj_release(obj);
         return ESP_ERR_INVALID_STATE;
     }
 
-    i2s_drv_state_t prev_state = obj->drv_state;
+    bool tx_held = (obj->tx != NULL) && (obj->mode & I2S_MODE_TX);
+    bool rx_held = (obj->rx != NULL) && (obj->mode & I2S_MODE_RX);
+    if (tx_held)
+        obj->tx_users++;
+    if (rx_held)
+        obj->rx_users++;
 
-    obj->drv_state = I2S_DRV_RECONFIGURING;
+    i2s_dma_t *tx = tx_held ? obj->tx : NULL;
+    i2s_dma_t *rx = rx_held ? obj->rx : NULL;
+    int buf_count = obj->dma_buf_count;
+    I2S_EXIT_CRITICAL();
 
-    QueueHandle_t tq = obj->tx ? obj->tx->queue : NULL;
-    QueueHandle_t rq = obj->rx ? obj->rx->queue : NULL;
-
-    xSemaphoreGive(obj->api_lock);
-
-    if (obj->mode & I2S_MODE_TX)
+    if (rx && rx->buf != NULL && rx->buf_size != 0)
     {
-        i2s_wake_dir_waiters(obj, true, tq);
-    }
-
-    if (obj->mode & I2S_MODE_RX)
-    {
-        i2s_wake_dir_waiters(obj, false, rq);
-    }
-
-    esp_err_t drain_err = i2s_wait_tx_rx_idle(obj);
-    if (drain_err != ESP_OK)
-    {
-        ESP_LOGE(I2S_TAG, "zero_dma_buffer: drain timeout, aborting zero");
-        xSemaphoreTake(obj->api_lock, portMAX_DELAY);
-        obj->drv_state = prev_state;
-        xSemaphoreGive(obj->api_lock);
-        i2s_obj_release(obj);
-        return drain_err;
-    }
-    i2s_stop_internal(i2s_num);
-
-    if (obj->rx && obj->rx->buf != NULL && obj->rx->buf_size != 0)
-    {
-        xSemaphoreTake(obj->rx->mux, portMAX_DELAY);
-
-        for (int i = 0; i < obj->dma_buf_count; i++)
+        for (int i = 0; i < buf_count; i++)
         {
-            if (obj->rx->buf[i])
-                memset(obj->rx->buf[i], 0, obj->rx->buf_size);
+            if (rx->buf[i])
+                memset(rx->buf[i], 0, rx->buf_size);
         }
-
-        obj->rx->rw_pos = 0;
-        obj->rx->curr_ptr = NULL;
-
-        if (obj->rx->queue)
-            xQueueReset(obj->rx->queue);
-
-        xSemaphoreGive(obj->rx->mux);
     }
 
-    if (obj->tx && obj->tx->buf != NULL && obj->tx->buf_size != 0)
+    if (tx && tx->buf != NULL && tx->buf_size != 0)
     {
-        xSemaphoreTake(obj->tx->mux, portMAX_DELAY);
-
-        for (int i = 0; i < obj->dma_buf_count; i++)
+        for (int i = 0; i < buf_count; i++)
         {
-            if (obj->tx->buf[i])
-                memset(obj->tx->buf[i], 0, obj->tx->buf_size);
+            if (tx->buf[i])
+                memset(tx->buf[i], 0, tx->buf_size);
         }
-
-        obj->tx->rw_pos = 0;
-        obj->tx->curr_ptr = NULL;
-
-        if (obj->tx->queue)
-            xQueueReset(obj->tx->queue);
-
-        xSemaphoreGive(obj->tx->mux);
     }
 
-    esp_err_t start_err = ESP_OK;
+    I2S_ENTER_CRITICAL();
+    if (tx_held && obj->tx_users > 0)
+        obj->tx_users--;
+    if (rx_held && obj->rx_users > 0)
+        obj->rx_users--;
+    I2S_EXIT_CRITICAL();
 
-    if (prev_state == I2S_DRV_RUNNING)
-    {
-        start_err = i2s_start_internal(i2s_num);
-    }
-
-    xSemaphoreTake(obj->api_lock, portMAX_DELAY);
-
-    if (prev_state == I2S_DRV_RUNNING && start_err == ESP_OK)
-        obj->drv_state = I2S_DRV_RUNNING;
-    else
-        obj->drv_state = I2S_DRV_STOPPED;
-
-    xSemaphoreGive(obj->api_lock);
     i2s_obj_release(obj);
-
-    return start_err;
+    return ESP_OK;
 }
 
 /* ===========================================================================
  *  i2s_write / i2s_read
  * ======================================================================== */
+
+static esp_err_t i2s_write_core_locked(i2s_obj_t *obj,
+                                       const void *src,
+                                       size_t size,
+                                       size_t *bytes_written,
+                                       TickType_t ticks_to_wait,
+                                       TickType_t start_tick)
+{
+    const char *src_byte = (const char *)src;
+
+    if (obj == NULL || obj->tx == NULL)
+        return ESP_ERR_INVALID_ARG;
+
+    while (size > 0)
+    {
+        if (obj->tx->curr_ptr == NULL || obj->tx->rw_pos >= obj->tx->buf_size)
+        {
+            void *buf = NULL;
+            bool running;
+            I2S_ENTER_CRITICAL();
+            running = (obj->drv_state == I2S_DRV_RUNNING && !obj->install_failed);
+            if (running)
+                obj->tx_waiters++;
+            I2S_EXIT_CRITICAL();
+            if (!running)
+                break;
+
+            BaseType_t ok = xQueueReceive(obj->tx->queue, &buf,
+                                          i2s_ticks_remaining(start_tick, ticks_to_wait));
+            I2S_ENTER_CRITICAL();
+            if (obj->tx_waiters > 0)
+                obj->tx_waiters--;
+            I2S_EXIT_CRITICAL();
+            if (ok != pdTRUE)
+                break;
+
+            if (buf == NULL)
+            {
+                if (obj->drv_state != I2S_DRV_RUNNING || obj->install_failed)
+                    break;
+                continue;
+            }
+
+            if (obj->drv_state != I2S_DRV_RUNNING || obj->install_failed)
+            {
+                /* Keep the dequeued buffer in the protected current slot. */
+                obj->tx->curr_ptr = buf;
+                obj->tx->rw_pos = 0;
+                break;
+            }
+            obj->tx->curr_ptr = buf;
+            obj->tx->rw_pos = 0;
+            continue;
+        }
+
+        if (obj->drv_state != I2S_DRV_RUNNING || obj->install_failed)
+            break;
+
+        size_t bytes = (size_t)(obj->tx->buf_size - obj->tx->rw_pos);
+        if (bytes > size)
+            bytes = size;
+        memcpy((char *)obj->tx->curr_ptr + obj->tx->rw_pos, src_byte, bytes);
+        obj->tx->rw_pos += (int)bytes;
+        src_byte += bytes;
+        size -= bytes;
+        *bytes_written += bytes;
+    }
+
+    if (*bytes_written == 0 &&
+        (obj->drv_state != I2S_DRV_RUNNING || obj->install_failed))
+        return ESP_ERR_INVALID_STATE;
+    return ESP_OK;
+}
 
 static esp_err_t i2s_write_core(i2s_obj_t *obj,
                                 const void *src,
@@ -1837,93 +2128,19 @@ static esp_err_t i2s_write_core(i2s_obj_t *obj,
                                 size_t *bytes_written,
                                 TickType_t ticks_to_wait)
 {
-    char *data_ptr, *src_byte = (char *)src;
-    size_t bytes_can_write;
-
     if (obj == NULL || obj->tx == NULL)
         return ESP_ERR_INVALID_ARG;
 
-    xSemaphoreTake(obj->tx->mux, portMAX_DELAY);
+    TickType_t start_tick = xTaskGetTickCount();
+    if (xSemaphoreTake(obj->tx->mux, ticks_to_wait) != pdTRUE)
+        return (obj->drv_state == I2S_DRV_RUNNING && !obj->install_failed)
+                   ? ESP_ERR_TIMEOUT
+                   : ESP_ERR_INVALID_STATE;
 
-    while (size > 0)
-    {
-        bool have_buffer =
-            (obj->tx->curr_ptr != NULL) &&
-            (obj->tx->rw_pos < obj->tx->buf_size);
-
-        if (!have_buffer)
-        {
-            void *buf = NULL;
-
-            xSemaphoreTake(obj->api_lock, portMAX_DELAY);
-            if (obj->drv_state != I2S_DRV_RUNNING)
-            {
-                xSemaphoreGive(obj->api_lock);
-                break;
-            }
-            obj->tx_waiters++;
-            xSemaphoreGive(obj->api_lock);
-
-            BaseType_t ok = xQueueReceive(obj->tx->queue, &buf, ticks_to_wait);
-
-            xSemaphoreTake(obj->api_lock, portMAX_DELAY);
-            obj->tx_waiters--;
-            xSemaphoreGive(obj->api_lock);
-
-            if (ok != pdTRUE)
-                break;
-
-            if (buf == NULL)
-            {
-                bool still_running;
-                xSemaphoreTake(obj->api_lock, portMAX_DELAY);
-                still_running = (obj->drv_state == I2S_DRV_RUNNING);
-                xSemaphoreGive(obj->api_lock);
-                if (!still_running)
-                    break;
-                continue;
-            }
-
-            bool still_running;
-            xSemaphoreTake(obj->api_lock, portMAX_DELAY);
-            still_running = (obj->drv_state == I2S_DRV_RUNNING);
-            xSemaphoreGive(obj->api_lock);
-
-            if (!still_running)
-            {
-                if (uxQueueSpacesAvailable(obj->tx->queue) == 0)
-                {
-                    void *discarded_buf = NULL;
-                    if (xQueueReceive(obj->tx->queue, &discarded_buf, 0) == pdPASS &&
-                        obj->tx_desc_auto_clear && discarded_buf != NULL)
-                    {
-                        memset(discarded_buf, 0, obj->tx->buf_size);
-                    }
-                }
-                if (xQueueSend(obj->tx->queue, &buf, 0) != pdPASS)
-                    ESP_LOGE(I2S_TAG, "failed to return TX DMA buffer after state transition");
-                break;
-            }
-
-            obj->tx->curr_ptr = buf;
-            obj->tx->rw_pos = 0;
-            continue;
-        }
-
-        data_ptr = (char *)obj->tx->curr_ptr + obj->tx->rw_pos;
-        bytes_can_write = (size_t)(obj->tx->buf_size - obj->tx->rw_pos);
-        if (bytes_can_write > size)
-            bytes_can_write = size;
-
-        memcpy(data_ptr, src_byte, bytes_can_write);
-        size -= bytes_can_write;
-        src_byte += bytes_can_write;
-        obj->tx->rw_pos += (int)bytes_can_write;
-        *bytes_written += bytes_can_write;
-    }
-
+    esp_err_t ret = i2s_write_core_locked(obj, src, size, bytes_written,
+                                           ticks_to_wait, start_tick);
     xSemaphoreGive(obj->tx->mux);
-    return ESP_OK;
+    return ret;
 }
 
 esp_err_t i2s_write(i2s_port_t i2s_num,
@@ -1934,7 +2151,7 @@ esp_err_t i2s_write(i2s_port_t i2s_num,
 {
     I2S_CHECK(bytes_written, "bytes_written is NULL", ESP_ERR_INVALID_ARG);
     *bytes_written = 0;
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
     I2S_CHECK((size < I2S_MAX_BUFFER_SIZE), "size is too large", ESP_ERR_INVALID_ARG);
     I2S_CHECK((src != NULL || size == 0), "src is NULL", ESP_ERR_INVALID_ARG);
     if (size == 0)
@@ -1942,18 +2159,28 @@ esp_err_t i2s_write(i2s_port_t i2s_num,
 
     i2s_obj_t *obj = i2s_obj_acquire(i2s_num);
     I2S_CHECK(obj, "i2s not installed or being uninstalled", ESP_ERR_INVALID_STATE);
-    if (obj->tx == NULL)
+    /* mode is immutable after install, so checking it here avoids a
+     * racy read of obj->tx (which set_clk may swap). The real tx
+     * pointer is re-checked inside i2s_write_core under the mux. */
+    if (!(obj->mode & I2S_MODE_TX))
     {
         i2s_obj_release(obj);
         return ESP_ERR_INVALID_ARG;
     }
-    if (!i2s_user_begin(obj, true))
+    TickType_t start_tick = xTaskGetTickCount();
+    esp_err_t begin_err = i2s_user_begin(obj, true);
+    if (begin_err != ESP_OK)
     {
         i2s_obj_release(obj);
-        return ESP_ERR_INVALID_STATE;
+        return begin_err;
     }
 
-    esp_err_t ret = i2s_write_core(obj, src, size, bytes_written, ticks_to_wait);
+    TickType_t remain = i2s_ticks_remaining(start_tick, ticks_to_wait);
+    esp_err_t ret = i2s_write_core(obj, src, size, bytes_written, remain);
+    if (ret == ESP_OK && *bytes_written == 0)
+        ret = (obj->drv_state == I2S_DRV_RUNNING && !obj->install_failed)
+                  ? ESP_ERR_TIMEOUT
+                  : ESP_ERR_INVALID_STATE;
     i2s_user_end(obj, true);
     i2s_obj_release(obj);
     return ret;
@@ -1969,7 +2196,7 @@ esp_err_t i2s_write_expand(i2s_port_t i2s_num,
 {
     I2S_CHECK(bytes_written, "bytes_written is NULL", ESP_ERR_INVALID_ARG);
     *bytes_written = 0;
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
     I2S_CHECK((size < I2S_MAX_BUFFER_SIZE), "size is too large", ESP_ERR_INVALID_ARG);
     I2S_CHECK((src != NULL || size == 0), "src is NULL", ESP_ERR_INVALID_ARG);
     I2S_CHECK((src_bits == 8 || src_bits == 16 || src_bits == 24),
@@ -1983,21 +2210,28 @@ esp_err_t i2s_write_expand(i2s_port_t i2s_num,
 
     i2s_obj_t *obj = i2s_obj_acquire(i2s_num);
     I2S_CHECK(obj, "i2s not installed or being uninstalled", ESP_ERR_INVALID_STATE);
-    if (obj->tx == NULL)
+    if (!(obj->mode & I2S_MODE_TX))
     {
         i2s_obj_release(obj);
         return ESP_ERR_INVALID_ARG;
     }
-    if (!i2s_user_begin(obj, true))
+    TickType_t start_tick = xTaskGetTickCount();
+    esp_err_t begin_err = i2s_user_begin(obj, true);
+    if (begin_err != ESP_OK)
     {
         i2s_obj_release(obj);
-        return ESP_ERR_INVALID_STATE;
+        return begin_err;
     }
 
-    int drv_bits;
-    xSemaphoreTake(obj->api_lock, portMAX_DELAY);
-    drv_bits = obj->bits_per_sample;
-    xSemaphoreGive(obj->api_lock);
+    /* The user reference pins the selected queue across format reads and the
+     * complete multi-chunk write. */
+    if (obj->tx == NULL)
+    {
+        i2s_user_end(obj, true);
+        i2s_obj_release(obj);
+        return ESP_ERR_INVALID_ARG;
+    }
+    int drv_bits = obj->bits_per_sample;
 
     if (!((drv_bits == I2S_BITS_PER_SAMPLE_16BIT && aim_bits == 16) ||
           (drv_bits == I2S_BITS_PER_SAMPLE_24BIT && aim_bits == 32)))
@@ -2035,53 +2269,86 @@ esp_err_t i2s_write_expand(i2s_port_t i2s_num,
         return ESP_ERR_INVALID_ARG;
     }
 
-    uint8_t *expanded = (uint8_t *)heap_caps_malloc(expanded_size, MALLOC_CAP_8BIT);
-    if (expanded == NULL)
+    TickType_t mux_wait = i2s_ticks_remaining(start_tick, ticks_to_wait);
+    if (xSemaphoreTake(obj->tx->mux, mux_wait) != pdTRUE)
     {
+        bool running = (obj->drv_state == I2S_DRV_RUNNING && !obj->install_failed);
         i2s_user_end(obj, true);
         i2s_obj_release(obj);
-        return ESP_ERR_NO_MEM;
+        return running ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_STATE;
+    }
+    if (obj->tx->curr_ptr != NULL && obj->tx->rw_pos < obj->tx->buf_size &&
+        (obj->tx->rw_pos % (int)aim_bytes) != 0)
+    {
+        /* A prior raw byte write left an incomplete target frame. Do not
+         * split an expanded sample across retry boundaries. */
+        xSemaphoreGive(obj->tx->mux);
+        i2s_user_end(obj, true);
+        i2s_obj_release(obj);
+        return ESP_ERR_INVALID_STATE;
     }
 
+    /* Expand in small chunks on the stack instead of one huge heap
+     * allocation (a 16 KB source expanded to 32-bit needs 32 KB
+     * contiguous — more than the whole ESP8266 heap). Each chunk is
+     * written with the remaining timeout budget. */
+    uint8_t chunk[I2S_EXPAND_CHUNK_SAMPLES * 4];
     const uint8_t *src_byte = (const uint8_t *)src;
-    uint8_t *dst_byte = expanded;
     int shift = (int)(aim_bits - src_bits);
+    size_t written = 0;
+    esp_err_t err = ESP_OK;
 
-    for (size_t i = 0; i < n_samples; i++)
+    size_t done_samples = 0;
+    while (done_samples < n_samples)
     {
-        int32_t sample = 0;
-        for (size_t b = 0; b < src_bytes; b++)
-            sample |= (int32_t)src_byte[b] << (b * 8);
+        size_t chunk_samples = n_samples - done_samples;
+        if (chunk_samples > I2S_EXPAND_CHUNK_SAMPLES)
+            chunk_samples = I2S_EXPAND_CHUNK_SAMPLES;
 
-        if (src_bits < 32)
+        uint8_t *dst_byte = chunk;
+        for (size_t i = 0; i < chunk_samples; i++)
         {
-            int32_t sign_bit = 1 << (src_bits - 1);
-            if (sample & sign_bit)
-                sample |= ~((1 << src_bits) - 1);
+            /* Left-justify the sample in aim_bits. Sign extension
+             * before the left shift has no effect on the low
+             * aim_bytes (the sign bits shift out), so it is omitted. */
+            uint32_t sample = 0;
+            for (size_t b = 0; b < src_bytes; b++)
+                sample |= (uint32_t)src_byte[b] << (b * 8);
+
+            uint32_t expanded_sample = sample << shift;
+            for (size_t b = 0; b < aim_bytes; b++)
+                dst_byte[b] = (uint8_t)((expanded_sample >> (b * 8)) & 0xFF);
+
+            src_byte += src_bytes;
+            dst_byte += aim_bytes;
         }
 
-        uint32_t expanded_sample = (uint32_t)sample << shift;
-        for (size_t b = 0; b < aim_bytes; b++)
-            dst_byte[b] = (uint8_t)((expanded_sample >> (b * 8)) & 0xFF);
+        size_t chunk_written = 0;
+        err = i2s_write_core_locked(obj, chunk, chunk_samples * aim_bytes,
+                                    &chunk_written, ticks_to_wait, start_tick);
+        written += chunk_written;
+        done_samples += chunk_written / aim_bytes;
 
-        src_byte += src_bytes;
-        dst_byte += aim_bytes;
+        if (err != ESP_OK)
+            break;
+        if (chunk_written < chunk_samples * aim_bytes)
+            break; /* timeout / stopped: partial write */
     }
 
-    size_t written = 0;
-    esp_err_t err = i2s_write_core(obj,
-                                   expanded,
-                                   expanded_size,
-                                   &written,
-                                   ticks_to_wait);
-    heap_caps_free(expanded);
-
-    if (err == ESP_OK)
-        *bytes_written = (written / aim_bytes) * src_bytes;
+    xSemaphoreGive(obj->tx->mux);
+    *bytes_written = (written / aim_bytes) * src_bytes;
+    /* A lower-level partial byte count is normally ESP_OK. If it contains
+     * only a fraction of one target sample, however, the public source-byte
+     * count is zero and the caller cannot account for it. Surface that case
+     * as a failure instead of claiming success with no reported input. */
+    if (*bytes_written == 0 && err == ESP_OK)
+        err = (obj->drv_state == I2S_DRV_RUNNING && !obj->install_failed)
+                  ? ESP_ERR_TIMEOUT
+                  : ESP_ERR_INVALID_STATE;
 
     i2s_user_end(obj, true);
     i2s_obj_release(obj);
-    return err;
+    return (*bytes_written > 0) ? ESP_OK : err;
 }
 
 esp_err_t i2s_read(i2s_port_t i2s_num,
@@ -2090,144 +2357,109 @@ esp_err_t i2s_read(i2s_port_t i2s_num,
                    size_t *bytes_read,
                    TickType_t ticks_to_wait)
 {
-    char *data_ptr, *dest_byte;
-    size_t bytes_can_read;
-
     I2S_CHECK(bytes_read, "bytes_read is NULL", ESP_ERR_INVALID_ARG);
     *bytes_read = 0;
-
-    dest_byte = (char *)dest;
-
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
     I2S_CHECK((size < I2S_MAX_BUFFER_SIZE), "size is too large", ESP_ERR_INVALID_ARG);
     I2S_CHECK((dest != NULL || size == 0), "dest is NULL", ESP_ERR_INVALID_ARG);
-
     if (size == 0)
         return ESP_OK;
 
     i2s_obj_t *obj = i2s_obj_acquire(i2s_num);
     I2S_CHECK(obj, "i2s not installed or being uninstalled", ESP_ERR_INVALID_STATE);
-    if (obj->rx == NULL)
+    if (!(obj->mode & I2S_MODE_RX))
     {
         i2s_obj_release(obj);
-        ESP_LOGE(I2S_TAG, "rx NULL");
+        ESP_LOGE(I2S_TAG, "rx not enabled");
         return ESP_ERR_INVALID_ARG;
     }
 
-    if (!i2s_user_begin(obj, false))
+    esp_err_t begin_err = i2s_user_begin(obj, false);
+    if (begin_err != ESP_OK)
     {
         i2s_obj_release(obj);
-        return ESP_ERR_INVALID_STATE;
+        return begin_err;
+    }
+    if (obj->rx == NULL)
+    {
+        i2s_user_end(obj, false);
+        i2s_obj_release(obj);
+        return ESP_ERR_INVALID_ARG;
     }
 
-    /* Hold the data mutex for the entire copy loop — see i2s_write(). */
-    xSemaphoreTake(obj->rx->mux, portMAX_DELAY);
+    char *dst = (char *)dest;
+    TickType_t start_tick = xTaskGetTickCount();
+    if (xSemaphoreTake(obj->rx->mux, ticks_to_wait) != pdTRUE)
+    {
+        bool running = (obj->drv_state == I2S_DRV_RUNNING && !obj->install_failed);
+        i2s_user_end(obj, false);
+        i2s_obj_release(obj);
+        return running ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_STATE;
+    }
 
     while (size > 0)
     {
-        bool have_buffer =
-            (obj->rx->curr_ptr != NULL) &&
-            (obj->rx->rw_pos < obj->rx->buf_size);
-
-        if (!have_buffer)
+        if (obj->rx->curr_ptr == NULL || obj->rx->rw_pos >= obj->rx->buf_size)
         {
             void *buf = NULL;
-
-            xSemaphoreTake(obj->api_lock, portMAX_DELAY);
-
-            if (obj->drv_state != I2S_DRV_RUNNING)
-            {
-                xSemaphoreGive(obj->api_lock);
+            bool running;
+            I2S_ENTER_CRITICAL();
+            running = (obj->drv_state == I2S_DRV_RUNNING && !obj->install_failed);
+            if (running)
+                obj->rx_waiters++;
+            I2S_EXIT_CRITICAL();
+            if (!running)
                 break;
-            }
 
-            obj->rx_waiters++;
-
-            xSemaphoreGive(obj->api_lock);
-
-            BaseType_t ok = xQueueReceive(obj->rx->queue, &buf, ticks_to_wait);
-
-            xSemaphoreTake(obj->api_lock, portMAX_DELAY);
-            obj->rx_waiters--;
-            xSemaphoreGive(obj->api_lock);
-
+            BaseType_t ok = xQueueReceive(obj->rx->queue, &buf,
+                                          i2s_ticks_remaining(start_tick, ticks_to_wait));
+            I2S_ENTER_CRITICAL();
+            if (obj->rx_waiters > 0)
+                obj->rx_waiters--;
+            I2S_EXIT_CRITICAL();
             if (ok != pdTRUE)
-            {
                 break;
-            }
-
             if (buf == NULL)
             {
-                bool still_running;
-
-                xSemaphoreTake(obj->api_lock, portMAX_DELAY);
-                still_running = (obj->drv_state == I2S_DRV_RUNNING);
-                xSemaphoreGive(obj->api_lock);
-
-                if (!still_running)
-                {
+                if (obj->drv_state != I2S_DRV_RUNNING || obj->install_failed)
                     break;
-                }
-
                 continue;
             }
-
-            /* drv_state is protected by api_lock — read it there instead of
-             * under the data mutex, keeping the locking discipline consistent
-             * with the rest of the driver. */
-            bool still_running;
-
-            xSemaphoreTake(obj->api_lock, portMAX_DELAY);
-            still_running = (obj->drv_state == I2S_DRV_RUNNING);
-            xSemaphoreGive(obj->api_lock);
-
-            if (!still_running)
+            if (obj->drv_state != I2S_DRV_RUNNING || obj->install_failed)
             {
-                /* A real buffer raced with stop/reconfiguration. Return it to the
-                 * RX free queue rather than losing it. */
-                if (uxQueueSpacesAvailable(obj->rx->queue) == 0)
-                {
-                    void *discarded_buf = NULL;
-                    (void)xQueueReceive(obj->rx->queue, &discarded_buf, 0);
-                }
-
-                if (xQueueSend(obj->rx->queue, &buf, 0) != pdPASS)
-                {
-                    ESP_LOGE(I2S_TAG, "failed to return RX DMA buffer after state transition");
-                }
+                /* Keep the received frame ahead of queued frames for rollback;
+                 * do not send it to the back or race the DMA ISR for a slot. */
+                obj->rx->curr_ptr = buf;
+                obj->rx->rw_pos = 0;
                 break;
             }
-
             obj->rx->curr_ptr = buf;
             obj->rx->rw_pos = 0;
-
             continue;
         }
 
-        data_ptr = (char *)obj->rx->curr_ptr;
-        data_ptr += obj->rx->rw_pos;
+        if (obj->drv_state != I2S_DRV_RUNNING || obj->install_failed)
+            break;
 
-        bytes_can_read = (size_t)(obj->rx->buf_size - obj->rx->rw_pos);
-
-        if (bytes_can_read > size)
-        {
-            bytes_can_read = size;
-        }
-
-        memcpy(dest_byte, data_ptr, bytes_can_read);
-
-        size -= bytes_can_read;
-        dest_byte += bytes_can_read;
-
-        obj->rx->rw_pos += (int)bytes_can_read;
-        (*bytes_read) += bytes_can_read;
+        size_t bytes = (size_t)(obj->rx->buf_size - obj->rx->rw_pos);
+        if (bytes > size)
+            bytes = size;
+        memcpy(dst, (char *)obj->rx->curr_ptr + obj->rx->rw_pos, bytes);
+        dst += bytes;
+        size -= bytes;
+        obj->rx->rw_pos += (int)bytes;
+        *bytes_read += bytes;
     }
 
     xSemaphoreGive(obj->rx->mux);
+    esp_err_t ret = ESP_OK;
+    if (*bytes_read == 0)
+        ret = (obj->drv_state == I2S_DRV_RUNNING && !obj->install_failed)
+                  ? ESP_ERR_TIMEOUT
+                  : ESP_ERR_INVALID_STATE;
     i2s_user_end(obj, false);
     i2s_obj_release(obj);
-
-    return ESP_OK;
+    return ret;
 }
 
 /* ===========================================================================
@@ -2237,14 +2469,24 @@ esp_err_t i2s_read(i2s_port_t i2s_num,
 /* ===========================================================================
  *  Internal cleanup for failed installation
  * ======================================================================== */
-static void i2s_cleanup_on_install_fail(i2s_port_t i2s_num, i2s_obj_t *obj, void *user_queue)
+static esp_err_t i2s_cleanup_on_install_fail(i2s_port_t i2s_num, i2s_obj_t *obj, void *user_queue)
 {
-    /* Publish the transition the same way i2s_driver_uninstall() does.
-     * i2s_obj_acquire() rejects UNINSTALLING, so no new references to
-     * the object can be acquired from this point on. */
+    /* Serialize cleanup with state writers before closing the object to new
+     * API references. If the lock remains busy, retain the object rather than
+     * racing a transition or freeing resources under its owner. */
+    if (xSemaphoreTake(obj->api_lock, pdMS_TO_TICKS(I2S_API_LOCK_TIMEOUT_MS)) != pdTRUE)
+    {
+        ESP_LOGE(I2S_TAG, "install_cleanup: api_lock busy; retaining retryable object");
+        I2S_ENTER_CRITICAL();
+        obj->install_failed = true;
+        obj->drv_state = I2S_DRV_STOPPED;
+        I2S_EXIT_CRITICAL();
+        return ESP_ERR_TIMEOUT;
+    }
     I2S_ENTER_CRITICAL();
     obj->drv_state = I2S_DRV_UNINSTALLING;
     I2S_EXIT_CRITICAL();
+    xSemaphoreGive(obj->api_lock);
 
     QueueHandle_t tq = obj->tx ? obj->tx->queue : NULL;
     QueueHandle_t rq = obj->rx ? obj->rx->queue : NULL;
@@ -2266,9 +2508,10 @@ static void i2s_cleanup_on_install_fail(i2s_port_t i2s_num, i2s_obj_t *obj, void
          * recover via i2s_driver_uninstall(). */
         ESP_LOGE(I2S_TAG, "install_cleanup: user drain timeout, aborting cleanup");
         I2S_ENTER_CRITICAL();
+        obj->install_failed = true;
         obj->drv_state = I2S_DRV_STOPPED;
         I2S_EXIT_CRITICAL();
-        return;
+        return ESP_ERR_TIMEOUT;
     }
 
     /* Wait for in-flight public API references to drain. The install call
@@ -2292,16 +2535,25 @@ static void i2s_cleanup_on_install_fail(i2s_port_t i2s_num, i2s_obj_t *obj, void
              * in-flight caller. */
             ESP_LOGE(I2S_TAG, "install_cleanup: API reference drain timeout, aborting cleanup");
             I2S_ENTER_CRITICAL();
+            obj->install_failed = true;
             obj->drv_state = I2S_DRV_STOPPED;
             I2S_EXIT_CRITICAL();
-            return;
+            return ESP_ERR_TIMEOUT;
         }
         vTaskDelay(1);
     }
 
     /* Stop hardware while p_i2s_obj[i2s_num] is still published:
      * i2s_stop_internal() requires the object to be reachable. */
-    xSemaphoreTake(obj->api_lock, portMAX_DELAY);
+    if (xSemaphoreTake(obj->api_lock, pdMS_TO_TICKS(I2S_API_LOCK_TIMEOUT_MS)) != pdTRUE)
+    {
+        ESP_LOGE(I2S_TAG, "install_cleanup: api_lock timeout; retaining retryable object");
+        I2S_ENTER_CRITICAL();
+        obj->install_failed = true;
+        obj->drv_state = I2S_DRV_STOPPED;
+        I2S_EXIT_CRITICAL();
+        return ESP_ERR_TIMEOUT;
+    }
     (void)i2s_stop_internal(i2s_num);
     xSemaphoreGive(obj->api_lock);
 
@@ -2325,13 +2577,12 @@ static void i2s_cleanup_on_install_fail(i2s_port_t i2s_num, i2s_obj_t *obj, void
     if (obj->i2s_queue != NULL)
     {
         vQueueDelete(obj->i2s_queue);
-        if (user_queue)
-            *((QueueHandle_t *)user_queue) = NULL;
         obj->i2s_queue = NULL;
     }
+    if (user_queue)
+        *((QueueHandle_t *)user_queue) = NULL;
 
     SemaphoreHandle_t api_lock = obj->api_lock;
-    EventGroupHandle_t idle_evt = obj->idle_evt;
 
     /* Unpublish before freeing the object. */
     I2S_ENTER_CRITICAL();
@@ -2341,29 +2592,26 @@ static void i2s_cleanup_on_install_fail(i2s_port_t i2s_num, i2s_obj_t *obj, void
 
     heap_caps_free(obj);
 
-    if (idle_evt)
-        vEventGroupDelete(idle_evt);
     if (api_lock)
         vSemaphoreDelete(api_lock);
+    return ESP_OK;
 }
 
 esp_err_t i2s_driver_uninstall(i2s_port_t i2s_num)
 {
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
 
-    i2s_obj_t *obj = NULL;
-
-    /* Take a stable reference before touching the object. */
-    I2S_ENTER_CRITICAL();
-    if (p_i2s_obj[i2s_num] == NULL)
+    i2s_obj_t *obj = i2s_obj_acquire_internal(i2s_num, true);
+    if (obj == NULL)
     {
-        I2S_EXIT_CRITICAL();
+        ESP_LOGE(I2S_TAG, "uninstall: not installed or already uninstalling");
         return ESP_ERR_INVALID_STATE;
     }
-    obj = p_i2s_obj[i2s_num];
-    obj->life_refs++;
-    I2S_EXIT_CRITICAL();
 
+    /* Take api_lock before publishing UNINSTALLING. This serializes with
+     * start/stop/set_clk state writers; otherwise one already-running writer
+     * could overwrite UNINSTALLING after uninstall has published it. The
+     * acquire reference keeps obj alive while we wait for the lock. */
     if (xSemaphoreTake(obj->api_lock, pdMS_TO_TICKS(I2S_API_LOCK_TIMEOUT_MS)) != pdTRUE)
     {
         i2s_obj_release(obj);
@@ -2371,30 +2619,27 @@ esp_err_t i2s_driver_uninstall(i2s_port_t i2s_num)
         return ESP_ERR_TIMEOUT;
     }
 
-    if (obj->drv_state == I2S_DRV_UNINSTALLING ||
-        obj->drv_state == I2S_DRV_STOPPING ||
-        obj->drv_state == I2S_DRV_RECONFIGURING ||
-        obj->drv_state == I2S_DRV_INSTALLING)
+    i2s_drv_state_t prev_state;
+    bool can_uninstall;
+    I2S_ENTER_CRITICAL();
+    prev_state = obj->drv_state;
+    can_uninstall = (prev_state != I2S_DRV_UNINSTALLING) &&
+                    (prev_state == I2S_DRV_RUNNING || prev_state == I2S_DRV_STOPPED ||
+                     obj->install_failed);
+    if (can_uninstall)
+        obj->drv_state = I2S_DRV_UNINSTALLING;
+    I2S_EXIT_CRITICAL();
+    xSemaphoreGive(obj->api_lock);
+
+    if (!can_uninstall)
     {
-        ESP_LOGE(I2S_TAG, "uninstall: cannot uninstall during transition (state=%d)", obj->drv_state);
-        xSemaphoreGive(obj->api_lock);
         i2s_obj_release(obj);
+        ESP_LOGE(I2S_TAG, "uninstall: transition in progress");
         return ESP_ERR_INVALID_STATE;
     }
 
-    i2s_drv_state_t prev_state = obj->drv_state;
-
-    /* Publish the transition under the same critical section used by
-     * i2s_obj_acquire(), so a concurrent API entry cannot observe a stale
-     * RUNNING state after uninstall has begun. */
-    I2S_ENTER_CRITICAL();
-    obj->drv_state = I2S_DRV_UNINSTALLING;
-    I2S_EXIT_CRITICAL();
-
     QueueHandle_t tq = obj->tx ? obj->tx->queue : NULL;
     QueueHandle_t rq = obj->rx ? obj->rx->queue : NULL;
-
-    xSemaphoreGive(obj->api_lock);
 
     if (obj->mode & I2S_MODE_TX)
     {
@@ -2410,8 +2655,14 @@ esp_err_t i2s_driver_uninstall(i2s_port_t i2s_num)
     if (drain_err != ESP_OK)
     {
         ESP_LOGE(I2S_TAG, "uninstall: drain timeout, aborting uninstall");
+        if (obj->mode & I2S_MODE_TX)
+            i2s_clean_sentinels_if_idle(obj, true, prev_state == I2S_DRV_RUNNING);
+        if (obj->mode & I2S_MODE_RX)
+            i2s_clean_sentinels_if_idle(obj, false, prev_state == I2S_DRV_RUNNING);
         xSemaphoreTake(obj->api_lock, portMAX_DELAY);
+        I2S_ENTER_CRITICAL();
         obj->drv_state = prev_state;
+        I2S_EXIT_CRITICAL();
         xSemaphoreGive(obj->api_lock);
         i2s_obj_release(obj);
         return drain_err;
@@ -2432,8 +2683,14 @@ esp_err_t i2s_driver_uninstall(i2s_port_t i2s_num)
         if ((xTaskGetTickCount() - start_tick) >= pdMS_TO_TICKS(I2S_DRAIN_TIMEOUT_MS))
         {
             ESP_LOGE(I2S_TAG, "uninstall: timeout waiting for API references to drain");
+            if (obj->mode & I2S_MODE_TX)
+                i2s_clean_sentinels_if_idle(obj, true, prev_state == I2S_DRV_RUNNING);
+            if (obj->mode & I2S_MODE_RX)
+                i2s_clean_sentinels_if_idle(obj, false, prev_state == I2S_DRV_RUNNING);
             xSemaphoreTake(obj->api_lock, portMAX_DELAY);
+            I2S_ENTER_CRITICAL();
             obj->drv_state = prev_state;
+            I2S_EXIT_CRITICAL();
             xSemaphoreGive(obj->api_lock);
             i2s_obj_release(obj);
             return ESP_ERR_TIMEOUT;
@@ -2459,20 +2716,29 @@ esp_err_t i2s_driver_uninstall(i2s_port_t i2s_num)
     SLC0.conf0.rx_rst = 0;
     I2S_MEMW();
 
-    if (obj->tx != NULL && (obj->mode & I2S_MODE_TX))
+    /* Free by pointer: a non-NULL queue is always owned by us, regardless
+     * of the (immutable) mode bits. */
+    if (obj->tx != NULL)
     {
         i2s_destroy_dma_queue(obj->tx);
         obj->tx = NULL;
     }
-    if (obj->rx != NULL && (obj->mode & I2S_MODE_RX))
+    if (obj->rx != NULL)
     {
         i2s_destroy_dma_queue(obj->rx);
         obj->rx = NULL;
     }
 
-    obj->i2s_queue = NULL;
+    /* Event queue: delete it here, exactly like the original SDK driver.
+     * The caller-supplied handle (*i2s_queue) becomes invalid at this
+     * point and must not be used or deleted again. */
+    if (obj->i2s_queue != NULL)
+    {
+        vQueueDelete(obj->i2s_queue);
+        obj->i2s_queue = NULL;
+    }
+
     SemaphoreHandle_t api_lock = obj->api_lock;
-    EventGroupHandle_t idle_evt = obj->idle_evt;
 
     /* Remove publication while the uninstall call itself still owns a ref. */
     I2S_ENTER_CRITICAL();
@@ -2483,8 +2749,6 @@ esp_err_t i2s_driver_uninstall(i2s_port_t i2s_num)
 
     heap_caps_free(obj);
 
-    if (idle_evt)
-        vEventGroupDelete(idle_evt);
     if (api_lock)
         vSemaphoreDelete(api_lock);
 
@@ -2502,7 +2766,9 @@ esp_err_t i2s_driver_install(i2s_port_t i2s_num,
 {
     esp_err_t err;
 
-    I2S_CHECK((i2s_num < I2S_NUM_MAX), "i2s_num error", ESP_ERR_INVALID_ARG);
+    I2S_CHECK(I2S_PORT_VALID(i2s_num), "i2s_num error", ESP_ERR_INVALID_ARG);
+    if (i2s_queue)
+        *((QueueHandle_t *)i2s_queue) = NULL;
     I2S_CHECK((i2s_config != NULL), "I2S configuration must not NULL", ESP_ERR_INVALID_ARG);
 
     I2S_CHECK((i2s_config->dma_buf_count >= 2 && i2s_config->dma_buf_count <= 128),
@@ -2521,8 +2787,7 @@ esp_err_t i2s_driver_install(i2s_port_t i2s_num,
               "mode must include TX and/or RX",
               ESP_ERR_INVALID_ARG);
 
-    I2S_CHECK((i2s_config->channel_format >= I2S_CHANNEL_FMT_RIGHT_LEFT &&
-               i2s_config->channel_format <= I2S_CHANNEL_FMT_ONLY_LEFT),
+    I2S_CHECK((i2s_config->channel_format <= I2S_CHANNEL_FMT_ONLY_LEFT),
               "channel_format invalid",
               ESP_ERR_INVALID_ARG);
 
@@ -2541,18 +2806,13 @@ esp_err_t i2s_driver_install(i2s_port_t i2s_num,
               "mode must not include both MASTER and SLAVE",
               ESP_ERR_INVALID_ARG);
 
-    I2S_CHECK((i2s_config->communication_format &
-               (I2S_COMM_FORMAT_I2S | I2S_COMM_FORMAT_I2S_MSB | I2S_COMM_FORMAT_I2S_LSB)) != 0,
-              "communication_format invalid",
-              ESP_ERR_INVALID_ARG);
-
-    I2S_CHECK((i2s_config->communication_format &
-               ~(I2S_COMM_FORMAT_I2S | I2S_COMM_FORMAT_I2S_MSB | I2S_COMM_FORMAT_I2S_LSB)) == 0,
-              "communication_format has unknown bits",
-              ESP_ERR_INVALID_ARG);
-
-    I2S_CHECK((i2s_config->communication_format & I2S_COMM_FORMAT_I2S),
-              "communication_format must include I2S_COMM_FORMAT_I2S",
+    /* One check instead of three contradictory ones: accept exactly the
+     * bits this driver understands (I2S | MSB | LSB) and require I2S. */
+    I2S_CHECK((i2s_config->communication_format & I2S_COMM_FORMAT_I2S) != 0 &&
+              ((uint32_t)i2s_config->communication_format &
+               ~(uint32_t)(I2S_COMM_FORMAT_I2S | I2S_COMM_FORMAT_I2S_MSB |
+                           I2S_COMM_FORMAT_I2S_LSB)) == 0,
+              "communication_format must include I2S and no unknown bits",
               ESP_ERR_INVALID_ARG);
 
     if (i2s_queue != NULL)
@@ -2567,8 +2827,10 @@ esp_err_t i2s_driver_install(i2s_port_t i2s_num,
     I2S_EXIT_CRITICAL();
     if (already_installed)
     {
+        /* Match the ESP8266 SDK's idempotent install contract. No new event
+         * queue handle is created or published for an existing instance. */
         ESP_LOGW(I2S_TAG, "I2S driver already installed");
-        return ESP_ERR_INVALID_STATE;
+        return ESP_OK;
     }
 
     i2s_obj_t *obj = (i2s_obj_t *)heap_caps_zalloc(sizeof(i2s_obj_t), MALLOC_CAP_8BIT);
@@ -2576,29 +2838,20 @@ esp_err_t i2s_driver_install(i2s_port_t i2s_num,
 
     obj->i2s_num = i2s_num;
     obj->drv_state = I2S_DRV_INSTALLING;
-    obj->dma = (slc_struct_t *)&SLC0;
+    obj->dma = &SLC0;
 
     obj->api_lock = xSemaphoreCreateMutex();
-    obj->idle_evt = xEventGroupCreate();
 
-    if (obj->api_lock == NULL || obj->idle_evt == NULL)
+    if (obj->api_lock == NULL)
     {
-        ESP_LOGE(I2S_TAG, "Failed to create api_lock / idle_evt");
+        ESP_LOGE(I2S_TAG, "Failed to create api_lock");
 
-        if (obj->api_lock)
-            vSemaphoreDelete(obj->api_lock);
-
-        if (obj->idle_evt)
-            vEventGroupDelete(obj->idle_evt);
-
+        /* Never touch p_i2s_obj[] here: the object has not been published
+         * yet, and a concurrent install may already own that slot. */
         heap_caps_free(obj);
-        p_i2s_obj[i2s_num] = NULL;
 
         return ESP_ERR_NO_MEM;
     }
-
-    /* Seed idle bits — no users yet. */
-    xEventGroupSetBits(obj->idle_evt, I2S_TX_IDLE_BIT | I2S_RX_IDLE_BIT);
 
     obj->queue_size = queue_size;
     obj->dma_buf_count = i2s_config->dma_buf_count;
@@ -2624,8 +2877,6 @@ esp_err_t i2s_driver_install(i2s_port_t i2s_num,
         I2S_EXIT_CRITICAL();
         if (obj->api_lock)
             vSemaphoreDelete(obj->api_lock);
-        if (obj->idle_evt)
-            vEventGroupDelete(obj->idle_evt);
         heap_caps_free(obj);
         return ESP_ERR_INVALID_STATE;
     }
@@ -2634,9 +2885,20 @@ esp_err_t i2s_driver_install(i2s_port_t i2s_num,
 
     dma_intr_register(i2s_intr_handler_default, obj);
 
+    /* Enable the BBPLL audio-clock output only while Wi-Fi is NOT initialised.
+     * The ROM I2C master that programs BBPLL is shared with the Wi-Fi PHY and
+     * is not re-entrant, and the PHY may rewrite this register itself during
+     * calibration. With Wi-Fi up the driver therefore never touches the
+     * register (the stock SDK driver does not either). No read-before-write:
+     * it would also use the shared I2C master and gains nothing here. */
     if (esp_wifi_get_state() == WIFI_STATE_DEINIT)
     {
-        rom_i2c_writeReg_Mask(0x67, 4, 4, 7, 7, 1);
+        rom_i2c_writeReg_Mask(I2S_BBPLL_BLOCK,
+                              I2S_BBPLL_HOST_ID,
+                              I2S_BBPLL_AUDIO_CLOCK_OUT_REG,
+                              I2S_BBPLL_AUDIO_CLOCK_OUT_BIT,
+                              I2S_BBPLL_AUDIO_CLOCK_OUT_BIT,
+                              1);
         I2S_MEMW();
     }
 
@@ -2645,12 +2907,10 @@ esp_err_t i2s_driver_install(i2s_port_t i2s_num,
     err = i2s_param_config(i2s_num, i2s_config);
     if (err != ESP_OK)
     {
-        i2s_cleanup_on_install_fail(i2s_num, obj, i2s_queue);
+        esp_err_t cleanup_err = i2s_cleanup_on_install_fail(i2s_num, obj, i2s_queue);
         ESP_LOGE(I2S_TAG, "I2S param configure error");
-        return err;
+        return (cleanup_err == ESP_OK) ? err : cleanup_err;
     }
-
-    bool event_queue_created = false;
 
     if (i2s_queue)
     {
@@ -2659,12 +2919,9 @@ esp_err_t i2s_driver_install(i2s_port_t i2s_num,
         if (obj->i2s_queue == NULL)
         {
             ESP_LOGE(I2S_TAG, "Failed to create i2s event queue");
-            i2s_cleanup_on_install_fail(i2s_num, obj, i2s_queue);
-            return ESP_ERR_NO_MEM;
+            esp_err_t cleanup_err = i2s_cleanup_on_install_fail(i2s_num, obj, i2s_queue);
+            return (cleanup_err == ESP_OK) ? ESP_ERR_NO_MEM : cleanup_err;
         }
-
-        event_queue_created = true;
-        *((QueueHandle_t *)i2s_queue) = obj->i2s_queue;
 
         ESP_LOGI(I2S_TAG,
                  "queue free spaces: %d",
@@ -2693,18 +2950,14 @@ esp_err_t i2s_driver_install(i2s_port_t i2s_num,
                  "I2S set_clk failed during install: 0x%x",
                  (int)set_clk_err);
 
-        if (event_queue_created && obj->i2s_queue)
-        {
-            vQueueDelete(obj->i2s_queue);
-            obj->i2s_queue = NULL;
-
-            if (i2s_queue)
-                *((QueueHandle_t *)i2s_queue) = NULL;
-        }
-
+        /* Event-queue teardown is owned by i2s_cleanup_on_install_fail()
+         * (it also clears the caller's handle); doing it here as well was
+         * duplicated logic that could delete the queue twice. */
         if (p_i2s_obj[i2s_num] != NULL)
         {
-            i2s_cleanup_on_install_fail(i2s_num, obj, i2s_queue);
+            esp_err_t cleanup_err = i2s_cleanup_on_install_fail(i2s_num, obj, i2s_queue);
+            if (cleanup_err != ESP_OK)
+                return cleanup_err;
         }
 
         return set_clk_err;
@@ -2715,8 +2968,8 @@ esp_err_t i2s_driver_install(i2s_port_t i2s_num,
     if (xSemaphoreTake(obj->api_lock, pdMS_TO_TICKS(I2S_API_LOCK_TIMEOUT_MS)) != pdTRUE)
     {
         ESP_LOGE(I2S_TAG, "install: api_lock busy during final start");
-        i2s_cleanup_on_install_fail(i2s_num, obj, i2s_queue);
-        return ESP_ERR_TIMEOUT;
+        esp_err_t cleanup_err = i2s_cleanup_on_install_fail(i2s_num, obj, i2s_queue);
+        return (cleanup_err == ESP_OK) ? ESP_ERR_TIMEOUT : cleanup_err;
     }
 
     if (obj->drv_state != I2S_DRV_INSTALLING)
@@ -2724,19 +2977,31 @@ esp_err_t i2s_driver_install(i2s_port_t i2s_num,
         i2s_drv_state_t st = obj->drv_state;
         xSemaphoreGive(obj->api_lock);
         ESP_LOGE(I2S_TAG, "install: unexpected state %d after set_clk", (int)st);
-        i2s_cleanup_on_install_fail(i2s_num, obj, i2s_queue);
-        return ESP_ERR_INVALID_STATE;
+        esp_err_t cleanup_err = i2s_cleanup_on_install_fail(i2s_num, obj, i2s_queue);
+        return (cleanup_err == ESP_OK) ? ESP_ERR_INVALID_STATE : cleanup_err;
     }
 
     esp_err_t start_err = i2s_start_internal(i2s_num);
-    obj->drv_state = (start_err == ESP_OK) ? I2S_DRV_RUNNING : I2S_DRV_STOPPED;
+    if (start_err == ESP_OK)
+    {
+        /* Publish the caller's queue handle before RUNNING becomes visible.
+         * This keeps a concurrent uninstall from deleting the queue between
+         * the state publication and the output-handle assignment. */
+        if (i2s_queue)
+            *((QueueHandle_t *)i2s_queue) = obj->i2s_queue;
+        obj->drv_state = I2S_DRV_RUNNING;
+    }
+    else
+    {
+        obj->drv_state = I2S_DRV_STOPPED;
+    }
     xSemaphoreGive(obj->api_lock);
 
     if (start_err != ESP_OK)
     {
         ESP_LOGE(I2S_TAG, "install: i2s_start_internal failed: 0x%x", (int)start_err);
-        i2s_cleanup_on_install_fail(i2s_num, obj, i2s_queue);
-        return start_err;
+        esp_err_t cleanup_err = i2s_cleanup_on_install_fail(i2s_num, obj, i2s_queue);
+        return (cleanup_err == ESP_OK) ? start_err : cleanup_err;
     }
 
     return ESP_OK;
@@ -2748,17 +3013,25 @@ esp_err_t i2s_driver_install(i2s_port_t i2s_num,
 
 i2s_drv_state_t i2s_get_driver_state(i2s_port_t i2s_num)
 {
-    i2s_obj_t *obj;
     i2s_drv_state_t state;
 
-    if (i2s_num >= I2S_NUM_MAX)
+    if (!I2S_PORT_VALID(i2s_num))
         return I2S_DRV_UNINIT;
 
-    obj = i2s_obj_acquire(i2s_num);
-    if (obj == NULL)
+    if (p_i2s_obj[i2s_num] == NULL)
         return I2S_DRV_UNINIT;
 
-    state = obj->drv_state;
-    i2s_obj_release(obj);
+    /* Read the state directly under the same critical section that
+     * publishes it. i2s_obj_acquire() rejects UNINSTALLING and would
+     * report UNINIT for an object that is still alive, which makes the
+     * state unobservable exactly when it matters most. The pointer is
+     * only dereferenced inside the critical section; a concurrent
+     * uninstall cannot free it before we read. */
+    I2S_ENTER_CRITICAL();
+    state = (p_i2s_obj[i2s_num] != NULL) ? p_i2s_obj[i2s_num]->drv_state
+                                         : I2S_DRV_UNINIT;
+    I2S_EXIT_CRITICAL();
+
     return state;
 }
+

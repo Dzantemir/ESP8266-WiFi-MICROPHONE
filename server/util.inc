@@ -11,6 +11,21 @@ FUNCTION FormatIP(BYVAL dwIP AS DWORD) AS STRING
     FUNCTION = USING$("#_.#_.#_.#", @p, @p[1], @p[2], @p[3])
 END FUNCTION
 
+' IsInvalidIPv4 - TRUE (1) if inet_addr() returned INADDR_NONE (255.255.255.255).
+' FIX: "targetIP <> %INADDR_NONE" compares a DWORD (0..4294967295) with an equate
+' that PowerBASIC may treat as a signed LONG (-1); the comparison could then never
+' match and bad input ("abc") slipped through as 255.255.255.255. Comparing the
+' four bytes avoids any signed/unsigned conversion question.
+FUNCTION IsInvalidIPv4(BYVAL dwIP AS DWORD) AS LONG
+    LOCAL p AS BYTE PTR
+    p = VARPTR(dwIP)
+    IF @p[0] = 255 AND @p[1] = 255 AND @p[2] = 255 AND @p[3] = 255 THEN
+        FUNCTION = 1
+    ELSE
+        FUNCTION = 0
+    END IF
+END FUNCTION
+
 ' AddLog - Append timestamped message to log textbox
 SUB AddLog(BYVAL sText AS STRING)
     ' Shutdown guard: once g_bShuttingDown=1, do not PostMessage into the
