@@ -10,9 +10,45 @@
 [![Firmware](https://img.shields.io/badge/Firmware-v2.2-brightgreen.svg)]()
 [![Platform](https://img.shields.io/badge/Platform-ESP8266%20%7C%20Windows-lightgrey.svg)]()
 
-**24-bit I2S capture • TPDF dithering • IMA ADPCM / PCM • UDP / TCP / Raw 802.11 TX • BWSOLA packet-loss concealment • Adaptive jitter buffer • MxR-malloc heap • Real-time playback • WAV recording • Supervisor watchdog • Deep sleep recovery**
+**24-bit I2S capture • TPDF dithering • IMA ADPCM / PCM • UDP / TCP / Raw 802.11 TX • BWSOLA packet-loss concealment • Adaptive jitter buffer • Latency catch-up • MxR-malloc heap • Real-time playback • WAV recording • Supervisor watchdog • WiFi boot retry**
 
 </div>
+
+<details>
+<summary>📑 <b>Table of contents</b></summary>
+
+- [✨ Features](#-features)
+- [📸 Social Preview](#-social-preview)
+- [🖥️ EASSP Server (Windows Receiver)](#️-eassp-server-windows-receiver)
+- [🏗️ Architecture](#️-architecture)
+  - [Firmware (ESP8266 RTOS SDK v3.4)](#firmware-esp8266-rtos-sdk-v34)
+  - [Firmware module layout](#firmware-module-layout-r3-a-refactor)
+  - [Server module layout](#server-module-layout-modularized)
+- [🔧 Hardware](#-hardware)
+  - [Bill of materials](#bill-of-materials)
+  - [Alternative I2S MEMS microphones](#alternative-i2s-mems-microphones)
+  - [Wiring diagram](#wiring-diagram)
+- [🚀 Quick Start](#-quick-start)
+  - [1. Build & flash firmware](#1-build--flash-firmware)
+  - [2. Configure WiFi & transport](#2-configure-wifi--transport)
+  - [3. Start the receiver](#3-start-the-receiver)
+  - [4. Virtual microphone (Discord / Zoom / OBS)](#4-virtual-microphone-optional--use-in-discordzoomobs)
+  - [5. Record](#5-record-optional)
+- [Security and Privacy](#security-and-privacy)
+- [Troubleshooting](#troubleshooting)
+- [⌨️ AT Command Reference](#️-at-command-reference)
+- [🎛️ AGC Presets](#️-agc-presets)
+- [🎵 Audio Quality](#-audio-quality)
+- [📡 Protocol](#-protocol)
+- [🏗️ Transport Architecture](#️-transport-architecture)
+- [🛡️ Reliability & Auto-Recovery](#️-reliability--auto-recovery-1)
+- [💾 MxR-malloc (Custom Heap Allocator)](#-mxr-malloc-custom-heap-allocator)
+- [📁 Project Structure](#-project-structure)
+- [⚙️ menuconfig Options](#️-menuconfig-options)
+- [🙏 Acknowledgments](#-acknowledgments)
+- [📄 License](#-license)
+
+</details>
 
 ---
 
@@ -26,28 +62,37 @@
 - **24-bit I2S capture** with INMP441 MEMS microphone
 - **TPDF dithering** (Wannamaker/Vanderkooy/Lipshitz) for 24→16-bit reduction
 - **Software AGC** with 9 presets (Studio→Surveillance), per-preset attack/release/target/noise gate, and a **min-gain floor** so Limiter/Surveillance can truly *attenuate* (not just boost)
-- **Fixed digital gain** (0–64×, +0 to +36 dB)
-- **IRAM-optimized** ADPCM encoder (zero flash cache stalls)
-- **DMA alignment fix** — zero-click audio on all sample rates (8–48 kHz)
+- **Fixed digital gain** 0–64× (0 = bypass, 8× = +18 dB … 64× = +36 dB), used when AGC is off
+- **IRAM-placed** ADPCM encoder and TPDF dither hot paths
+- **DMA alignment** — sample counts are aligned to reduce word-boundary artifacts
 - **I2S RX timing delays** (`AT+TIMING`) for skew compensation on long wires
+- **Automatic frame duration** — prefers 60/50/40/30/25/20/15/10/5 ms, subject
+  to packet-size and DMA constraints and `STREAMER_MAX_FRAME_MS` (20 ms by
+  default); retries a shorter frame if memory is tight
+- **Memory-aware buffers** — byte-accessed audio buffers use DRAM; qualifying
+  32-bit-only buffers may use IRAM. DMA buffers remain in DMA-capable DRAM
 
 </td>
 <td width="50%" valign="top">
 
 ### 📡 Triple Transport Modes
-- **UDP Mode**: Standard WiFi via router, 5+ Mbps throughput
-- **TCP Mode**: ESP = listener, server connects. Length-prefix framing,
-  guaranteed delivery, non-blocking send with backpressure. Persistent
-  listening socket across stop→start cycles (no EADDRINUSE).
+- **UDP Mode**: WiFi via an access point; packets may be lost or reordered
+- **TCP Mode**: ESP = listener, server connects. Length-prefix framing
+  (`[u16 len BE][16-byte header][payload]`, header + payload ≤ 1400 B),
+  blocking `send()` with `SO_SNDTIMEO` — backpressure flows through the task
+  queues. Persistent listening socket across stop→start cycles (no EADDRINUSE).
   Configurable via menuconfig: TCP_NODELAY, keepalive (idle/interval/count),
-  SO_LINGER=0 (skip TIME_WAIT, prevent heap exhaustion),
-  per-frame send deadline + EAGAIN retry cap
+  optional SO_LINGER=0 (RST close), a frame-send deadline check and an
+  EAGAIN retry cap
 - **Raw 802.11 TX Mode**: Broadcast directly to Monitor Mode receiver
-  - No router needed, fixed 11 Mbps TX rate (802.11b)
+  - No router needed; configures an 11 Mbps TX rate (802.11b)
   - Sequence-numbered frames with auto-increment
-  - WiFi channel 1–14 (`AT+WCH`)
+  - WiFi channel 1–14 (`AT+WCH`); use only channels legal in your region
+  - Requires a separate monitor-mode receiver; the included Windows server
+    supports **UDP and TCP only**
 
-Switchable at runtime via `AT+XPORT=0|1|2` + `AT+RST`
+Select via `AT+XPORT=0|1|2`, then use `AT+RST` to apply **any** transport
+change, including UDP↔TCP.
 
 </td>
 </tr>
@@ -55,23 +100,26 @@ Switchable at runtime via `AT+XPORT=0|1|2` + `AT+RST`
 <td width="50%" valign="top">
 
 ### 🎵 Dual Codec Support
-- **IMA ADPCM** (DVI4/RFC 3551): 4 bits/sample, ~32 kbps at 16 kHz
-  - RFC 3551 nibble packing (high nibble first)
-  - Per-channel DVI4 header with predictor + step index
-  - Stereo = two independent DVI4 blocks per packet
-- **Raw PCM**: 16-bit or 24-bit signed, little-endian
-  - 24-bit PCM passes through bit-perfect
-  - Stereo interleaved
+- **IMA ADPCM** (DVI4-style): 4 bits/sample, **64 kbps** at 16 kHz mono
+  before block, packet and network headers
+  - High nibble first, with a 4-byte predictor/index header per channel
+  - Predictor is little-endian and stereo uses two channel blocks: this is a
+    project-specific wire format, **not strict RFC 3551/RTP**
+- **Raw PCM**: 16-bit or 24-bit signed, little-endian, stereo interleaved
+  - 24-bit packing preserves the post-processing sample; gain or AGC may have
+    already changed the microphone input
 
 </td>
 <td width="50%" valign="top">
 
 ### 🔄 On-the-Fly Format Switching
-- Change sample rate, channels, bit depth, codec, transport **without rebooting**
-- `AT+HOTRESTART` restarts the stream pipeline in ~200 ms
-- Transport switch (UDP↔TCP↔RawTX) with automatic old-transport cleanup
+- Change sample rate, channels, bit depth, codec, gain/AGC **without rebooting**
+- `AT+HOTRESTART` restarts the stream pipeline — only while a stream is active,
+  otherwise the new settings apply on the next start
+- Changing the transport is separate: `AT+XPORT` needs `AT+RST`, even for
+  UDP↔TCP
 - Receiver **auto-detects** format change from packet header
-- Reopens WaveOut with new format seamlessly
+- Reopens WaveOut with the new format; a restart can interrupt playback
 - Resets ADPCM decoder state on codec change
 
 </td>
@@ -87,27 +135,39 @@ Switchable at runtime via `AT+XPORT=0|1|2` + `AT+RST`
 - **Adaptive jitter buffer** — 256 KB ring per device, grow-only
   (120 ms initial → 80 ms refill → 200 ms ceiling), drops oldest on
   overflow instead of triggering re-prebuffer chaos
-- **Startup click suppression** — skips first 1 s (INMP441 transient +
-  stale DMA), then 1 s raised-cosine fade-in (zero slope at both ends)
-- **Clock drift fix** — WaveOut opens at ESP's *actual* I2S rate
-  (e.g. 43860 Hz for nominal 44100), Windows resamples the rest
-- **HOTRESTART detection** — distinguishes a real hot-restart (seq
-  backward jump > 32768 + timestamp < 1000 ms) from natural 65535→0 wrap
+- **Startup click suppression** — skips approximately the first second of
+  audio, then applies a 1 s raised-cosine fade on 16-bit playback
+- **Clock drift compensation** — WaveOut opens at a rate estimated from the
+  ESP I2S divider (e.g. 43860 Hz for nominal 44100); verify on hardware
+- **Latency catch-up** — after a WiFi stall the network can deliver a burst of
+  queued packets; when the ring holds more than 500 ms (and ≥ 2× the adaptive
+  ceiling) the oldest whole frames are dropped to reduce latency; the cut
+  may itself be audible
+- **HOTRESTART detection** — uses sequence numbers and timestamps, including
+  an additional early-restart heuristic; it is not a delivery guarantee
 
 </td>
 <td width="50%" valign="top">
 
 ### 🛡️ Reliability & Auto-Recovery
-- **Supervisor task** (software watchdog): monitors heap, pipeline liveness
-  (I2S/TX frame counters), and stack high-water marks → instant
-  `esp_restart()` on failure. Catches "soft" deadlocks the HW WDT can't see
-- **WiFi boot retry + deep sleep**: tries AP N times, then deep sleeps 1–2 min
-  → reboot → retry. Prevents zombie state when AP is unreachable
+- **Supervisor task** (software watchdog, if enabled): monitors heap, pipeline
+  liveness (I2S/TX counters, task handle, consecutive drops), and stack
+  high-water marks; it requests a restart when its checks detect a failure
+- **WiFi boot retry + sleep** (if enabled): tries the AP N times, then sleeps
+  → reboot → retry. Soft sleep (`vTaskDelay` + restart) is the Kconfig default;
+  deep sleep is optional
 - **WiFi reconnect backoff**: exponential 1–15 s between retries at runtime
+- **Static-IP fallback**: if DHCP stays silent for 8 s and the cached lease came
+  from the same AP, the last IP is applied so streaming can continue
+- **Beacon-loss timeout** (10 s) and configurable **modem power-save mode**
+  (`NONE` / `MIN_MODEM` / `MAX_MODEM`)
+- **Service-port watchdog**: the stream stops itself when the server's DISCOVER
+  heartbeat disappears for 15 s; DISCOVER from other hosts is ignored
 - **TCP leak fixes**: `init_listen()` no longer kills valid pre-connected
-  clients; SO_LINGER=0 skips TIME_WAIT; per-frame send deadline bounds mutex hold
-- **Sleep/wake recovery**: receiver detects PC sleep/wake (WM_POWERBROADCAST),
-  forces CONFIGURE resend + TCP reconnect + WaveOut reopen. Survives 15+ min sleep
+  clients; optional SO_LINGER=0 requests an RST close. The frame deadline is
+  checked between blocking sends, not during one
+- **Sleep/wake recovery**: receiver handles PC sleep/wake (WM_POWERBROADCAST),
+  re-sends CONFIGURE and attempts TCP reconnect and WaveOut reopen
 - **WM_DEVICECHANGE debounce**: 2 s timer absorbs HDMI/USB audio re-init bursts
 
 </td>
@@ -116,32 +176,39 @@ Switchable at runtime via `AT+XPORT=0|1|2` + `AT+RST`
 <td width="50%" valign="top">
 
 ### 🎛️ Full AT Command Interface
-- Configure everything over UART (115200 baud)
-- All settings persist in NVS flash immediately (no separate save)
-- **Query form** for every parameter: `AT+CMD?` → `+CMD:value`
+- Configure stream, WiFi and transport over UART (115200 baud)
+- Configuration changes are saved to NVS on success (no separate save);
+  `AT+LOG` is a temporary runtime setting, not a saved configuration option
+- **Query form** for configurable parameters: `AT+CMD?` → `+CMD:value`
 - **Quoted WiFi form** for SSIDs with commas:
-  `AT+WIFI="My,Home,Network","secret"`
+  `AT+WIFI="My,Home,Network","secret123"`
 - `AT+GMR` — firmware/version info
 - `AT+LOG=0|1` — mute/restore ESP_LOG output (frees UART bandwidth)
 - `AT+BATT?` — battery voltage & charge (when battery monitoring enabled)
-- `AT+HOTRESTART` applies audio + transport changes instantly
-- `AT+HELP` — live command list straight from the device
+- `AT+HOTRESTART` requests a pipeline restart for audio changes while streaming
+- `AT+HELP` — command summary from the device (the handler also supports `AT+LOG`)
+- Whitespace-tolerant parser: `AT+ RATE=16000`, `AT+RATE ?`, `AT+RATE= 16000`
 
 </td>
 <td width="50%" valign="top">
 
-### 💾 MxR-malloc Heap (NEW)
+### 💾 MxR-malloc Heap
 - Custom heap allocator that **replaces the ESP8266 RTOS SDK default heap**
-- 8-byte descriptors, **best-fit** allocation with early-exit heuristic
-- **Anti-fragmentation**: anti-sliver expansion, cross-region fallback
-  (DRAM ↔ IRAM) with conservative/moderate/aggressive guards
-- **IRAM support** with EXEC zone reserve (exec allocations isolated)
-- Up to 32 DRAM + 32 IRAM-fallback regions, configurable via menuconfig
+- 8-byte **out-of-band** descriptors (no in-band headers), **best-fit**
+  allocation with early-exit heuristic
+- **Size-class regions**: 7 DRAM + 7 IRAM-fallback regions by default (up to
+  32 + 32); configurable cross-region fallback trades isolation for capacity
+- **Anti-fragmentation**: anti-sliver expansion, per-arena cross-region guards
+  and an optional fallback from DRAM to eligible IRAM
+- **IRAM support** with a hard-bound EXEC zone reserve (exec allocations isolated)
+- Ordinary `malloc`/`calloc`/`realloc`/`zalloc` stay in byte-addressable DRAM
+  by default (`MXR_DEFAULT_DRAM_ONLY=y`)
 - Three integration modes: Wrap (`--wrap=heap_caps_*`), Compat, Port
 - Rich diagnostics: `mxr_get_status()` / `mxr_dump()` expose fragmentation %,
   gap count, cross-region stats, allocation failure reasons
-- Transparent — existing `malloc`/`free`/`pvPortMalloc`/`heap_caps_*`
-  calls are intercepted automatically in Wrap mode
+- In Wrap mode, enabled linker wrappers redirect heap API calls; actual
+  interception depends on the configured flags and the final linked ELF
+- Full documentation: [Dzantemir/MXR-MALLOC](https://github.com/Dzantemir/MXR-MALLOC)
 
 </td>
 </tr>
@@ -166,10 +233,12 @@ Switchable at runtime via `AT+XPORT=0|1|2` + `AT+RST`
   socket or TCP connection automatically; per-device auto-restart on switch
 - **13-column ListView**: Name(MAC), IP:Port, Status, Rate, Bits, Ch, Codec,
   RSSI, Heap, FW, Pkts, Lost, Duration — all column widths persisted to INI
-- **WAV recording**: 1 GB auto-split, correct headers for all formats,
-  per-device filter (only the selected device is dumped)
-- **24-bit playback**: native WaveOut, auto-fallback to 16-bit
+- **WAV recording**: 1 GB auto-split and selected-device filter; if no row
+  is selected, data from multiple streams can be interleaved, not mixed
+- **24-bit playback**: available when BWSOLA is disabled and WaveOut accepts it;
+  BWSOLA is enabled in the checked-in server and forces 16-bit playback
 - **Real-time stats**: RSSI, heap, packet loss, duration, 64-bit byte counter
+- **Latency catch-up** after WiFi stalls / packet bursts (drops the oldest whole frames)
 - **Single-instance**: second launch brings the running instance to the front
 - **Async logging**: worker threads PostMessage to the GUI thread — no
   deadlocks during shutdown
@@ -199,9 +268,9 @@ Switchable at runtime via `AT+XPORT=0|1|2` + `AT+RST`
                     ESP8266 Firmware
  ┌─────────────────────────────────────────────────────────┐
  │                                                         │
- │  INMP441 ──I2S──> TPDF Dither ──> ADPCM/PCM ──> WiFi  │
- │   24-bit           24→16 bit       Encode        TX    │
- │   capture          dither          DVI4/PCM            │
+ │  INMP441 ──I2S──> Gain/AGC ──> ADPCM or PCM ──> WiFi  │
+ │   capture         per frame     encode/pack      TX     │
+ │                  ADPCM: 24→16 TPDF when applicable     │
  │                                                         │
  │  ┌──────────┐  ┌───────────┐  ┌──────────┐             │
  │  │ I2S Task │->│ Enc Task  │->│ TX Task  │             │
@@ -215,30 +284,30 @@ Switchable at runtime via `AT+XPORT=0|1|2` + `AT+RST`
  │                                 └─────┴─────┴───────┘  │
  │                                                         │
  │  ┌──────────────────────────────────────────────────┐  │
- │  │ MxR-malloc   (replaces SDK heap)              │  │
+ │  │ MxR-malloc   (replaces SDK heap)                 │  │
  │  │   best-fit · anti-fragment · DRAM↔IRAM fallback  │  │
  │  └──────────────────────────────────────────────────┘  │
  │  ┌──────────────────────────────────────────────────┐  │
- │  │ Supervisor Task (prio: 1 — software watchdog)   │  │
+ │  │ Supervisor Task (optional; prio: 1 by default)  │  │
  │  │   • Heap < 15KB? → esp_restart()               │  │
  │  │   • Pipeline stalled 15s? → esp_restart()      │  │
  │  │   • Stack < 256B? → esp_restart()              │  │
  │  └──────────────────────────────────────────────────┘  │
  │  ┌──────────────────────────────────────────────────┐  │
  │  │ WiFi Boot Retry + Reconnect Backoff             │  │
- │  │   • Boot: try AP ×3 → deep sleep 2 min → reboot │  │
+ │  │   • Boot: try AP ×3 → sleep 2 min → reboot      │  │
  │  │   • Runtime: backoff 1–15s between retries      │  │
+ │  │   • Static-IP fallback · beacon-loss timeout    │  │
  │  └──────────────────────────────────────────────────┘  │
  └─────────────────────────────────────────────────────────┘
                           │
             ┌─────────────┼─────────────┐
             ▼             ▼             ▼
-         UDP socket   TCP listener   Raw 802.11
-         (datagram)   (framing)      (broadcast)
-            │             │             │
-            └─────────────┼─────────────┘
-                          ▼
-                    Windows Receiver
+         UDP socket   TCP listener   Raw 802.11 broadcast
+            │             │             └─> separate monitor-mode receiver
+            └──────┬──────┘                (not the bundled Windows server)
+                   ▼
+            Windows Receiver
  ┌─────────────────────────────────────────────────────────┐
  │                                                         │
  │  Transport RECV ──> Header Parse ──> ADPCM Decode ──>  │
@@ -250,9 +319,9 @@ Switchable at runtime via `AT+XPORT=0|1|2` + `AT+RST`
  │                       └─────────┬──────────┘            │
  │                                 │                       │
  │  + BWSOLA PLC (packet-loss concealment)                │
- │  + Burst-submit prebuffer (click-free startup)         │
- │  + Startup skip + raised-cosine fade-in                │
- │  + Overflow vs underrun distinction (no false clicks)  │
+ │  + Burst-submit prebuffer to reduce startup underruns  │
+ │  + Startup skip + 16-bit raised-cosine fade-in         │
+ │  + Overflow vs underrun handling                       │
  │  + Clock drift fix (EspActualRate → 43860 Hz)          │
  │  + WAV Recording (1 GB auto-split, per-device filter)  │
  │  + ListView with live device stats (13 columns)        │
@@ -274,7 +343,7 @@ with compile-time cross-validation `#error` checks.
 ```
 firmware/main/
 ├── main.c              app_main, WiFi boot retry, supervisor launch
-├── pipeline.c          start/stop_streaming, 4 pipeline tasks, memory pools
+├── pipeline.c          start/stop_streaming, 3 pipeline tasks, memory pools
 ├── supervisor.c        software watchdog (heap/stall/stack)
 ├── stream_control.c    streaming_* API + FreeRTOS EventGroup
 ├── wifi_sta.c          WiFi STA + Raw TX + reconnect backoff
@@ -291,13 +360,14 @@ firmware/main/
 ├── rawtx_stream.c      Raw 802.11 TX transport (independent)
 ├── stream_mode.c       transport vtable (ops tables)
 ├── socket_util.c       shared setsockopt helpers
-└── battery.c           optional TOUT ADC battery monitoring
+├── battery.c           optional TOUT ADC battery monitoring
+└── tx_stall.c          LMAC data-TX wedge detector (not in CMakeLists SRCS)
 ```
 
 ### Server Module Layout (modularized)
 
 The Windows receiver was split from a single `eassp_server.bas` into a main
-file plus 19 focused `.inc` modules:
+file plus 18 focused `.inc` modules:
 
 ```
 server/
@@ -336,37 +406,51 @@ server/
 | INMP441 I2S MEMS microphone module | 24-bit audio capture | ~$1–2 |
 | USB-to-UART adapter (CP2102 / CH340) | Flashing + AT commands | ~$1–2 |
 
-> **ESP8285**: fully compatible — an ESP8266 with integrated 1 MB flash in a
-> single chip. Any ESP8285-based module (ESP-M1, ESP-M2, WROOM-02) works
-> without modifications.
+> **ESP8285** integrates the flash with an ESP8266-compatible core. Check that
+> your particular module exposes GPIO12/13/14 and that its flash size and
+> partition layout fit the build; pin availability varies between modules.
 
-> **Battery operation (optional)**: enable `STREAMER_BATTERY_ENABLED` in
-> menuconfig and add a voltage divider (R1=100 kΩ, R2=33 kΩ) from the battery
-> to the TOUT pin. The firmware deep-sleeps on critical voltage and reports
-> level via `AT+BATT?`. See `docs/wiring.md` for details.
+> **Battery monitoring is optional and disabled by default.** Bare ESP8266 TOUT
+> is a 0–1 V ADC input; some development boards add their own divider to A0.
+> Design and verify the divider for the **maximum charged battery voltage**,
+> component tolerances and your board's actual circuit, then calibrate
+> `STREAMER_BATT_DIVIDER_RATIO` with a multimeter. Do not assume the example
+> divider in `docs/wiring.md` is safe or calibrated: 100 kΩ/33 kΩ produces
+> approximately 1.04 V at 4.2 V, and the default coefficient is not the ideal
+> divider ratio. The software cutoff is not a substitute for a protected cell,
+> suitable charger and battery-protection circuit. Deep-sleep wake needs
+> GPIO16 connected to RST.
 
 ### Alternative I2S MEMS Microphones
 
-The project targets the INMP441 but works with any I2S MEMS mic supporting
-**Philips I2S** (MSB-first) or **LSB-justified** format. Configure via
-`AT+FMT=0` (Philips) or `AT+FMT=1` (LSB).
+The project targets the INMP441; the others are candidates, not tested
+replacements. Verify supply voltage, pinout, channel selection, timing and
+sample-rate range for the exact microphone and breakout board.
 
-| Microphone | Bits | Format | Notes |
-|------------|:----:|--------|-------|
-| **INMP441** | 24-bit | Philips I2S | Default, recommended. Best SNR (61 dB). |
-| **ICS-43434** | 24-bit | Philips I2S | Drop-in compatible, similar quality. |
-| **ICS-43432** | 24-bit | Philips I2S | Lower power variant of ICS-43434. |
-| **SPH0645LM4H-B** | 18-bit | LSB-justified | Use `AT+FMT=1` (LSB mode). 18-bit left-justified in 32-bit word. |
-| **MSM261S4030H0R** | 16-bit | Philips I2S | 16-bit output, use `AT+BITS=16`. |
-| **SPH0641LU4H-1** | 16-bit | LSB-justified | Use `AT+FMT=1` + `AT+BITS=16`. |
+| Microphone | Datasheet output | Notes |
+|------------|------------------|-------|
+| **INMP441** | 24-bit Philips I2S | Project's reference microphone [1](https://www.mouser.com/datasheet/2/400/INMP441-1112508.pdf) |
+| **ICS-43434** | 24-bit I2S | Candidate; check its operating modes and timing [2](https://www.invensense.tdk.com/en-us/products/microphone/ics-43434) |
+| **ICS-43432** | 24-bit Philips I2S | Candidate; verify timing and board connections [3](https://www.mouser.com/datasheet/2/400/ICS-43432_DS-1113358.pdf) |
+| **SPH0645LM4H-B** | 24-bit Philips I2S, 18-bit precision | Not left-justified mode; check clock range and 64-BCLK frame [4](https://mm.digikey.com/Volume0/opasdata/d220001/medias/docus/908/SPH0645LM4H-B.pdf) |
+| **MSM261S4030H0R** | 24-bit I2S in a 32-bit slot | Check `CHIPEN`, VDD and clock requirements [5](https://files.waveshare.com/upload/0/01/MSM261S4030H0R.pdf) |
 
-> **Wiring is identical** for all listed microphones: SCK→GPIO13, WS→GPIO14,
-> SD→GPIO12, L/R→GND (left) or VDD (right). No hardware changes needed — only
-> `AT+FMT` and `AT+BITS` settings differ.
+**PDM is not I2S PCM:** SPH0641LU4H-1 has a single-bit PDM output [6](https://mm.digikey.com/Volume0/opasdata/d220001/medias/docus/930/SPH0641LU4H-1.PDF).
+It cannot be used directly with this PCM I2S capture path merely by changing
+`AT+FMT` or `AT+BITS`.
+
+> **Clock compatibility needs hardware verification:** the INMP441 datasheet
+> specifies 64 BCLK cycles per WS frame. The custom driver's divider calculation
+> assumes 32 cycles for 16-bit and 48 for 24-bit (`i2s_set_rate()` in
+> `firmware/components/i2s_custom/i2s.c`). The actual pin timing and microphone
+> behavior have not been verified here; measure BCLK/WS and test the chosen
+> setup instead of assuming datasheet compatibility. A compatible word format
+> alone is not enough.
 >
-> **24-bit vs 16-bit**: the firmware supports both natively. In 24-bit mode,
-> TPDF dithering is applied before ADPCM encoding. In 16-bit mode, samples
-> pass through directly (no dithering needed). Use `AT+BITS=16` for 16-bit mics.
+> The firmware offers `AT+FMT=0` (Philips) and `AT+FMT=1` (zero-shift/LSB),
+> and 16/24-bit capture settings. For 24-bit capture, TPDF dither is used for
+> the 16-bit ADPCM input; 24-bit PCM is packed without that reduction. Gain/AGC
+> can affect both paths.
 
 ### Wiring Diagram
 
@@ -384,15 +468,19 @@ The project targets the INMP441 but works with any I2S MEMS mic supporting
  └──────────────┘              └──────────────┘
 ```
 
-> ⚠️ **Note**: add a 100 kΩ pulldown resistor on GPIO12 (INMP441 SD line) to
-> ensure correct boot mode.
+> **ESP8266 boot pins:** for normal flash boot GPIO0 and GPIO2 must be high and
+> GPIO15 low; GPIO12 is not an ESP8266 boot-mode strapping pin. A weak pulldown
+> on the mic's SD line can be used to avoid a floating input, but is not needed
+> to select the boot mode. The older `docs/wiring.md` describes GPIO12 as a
+> boot/flash-voltage strap; that statement applies to some ESP32 variants, not
+> ESP8266. See [Espressif's boot-mode guide](https://docs.espressif.com/projects/esptool/en/latest/esp8266/advanced-topics/boot-mode-selection.html).
 
 > 💡 **Tip**: place a 0.1 µF ceramic capacitor between INMP441 VDD and GND, as
 > close to the microphone as possible.
 
 > 🎧 **Studio-quality mods** (see `docs/wiring.md`): ferrite bead on VDD,
-> 33–100 Ω series resistors on I2S lines, and a direct GND connection —
-> yields 6–12 dB SNR improvement over basic wiring.
+> 33–100 Ω series resistors on I2S lines, and a direct GND connection may help
+> reduce interference; verify any improvement on your own hardware.
 
 ---
 
@@ -413,96 +501,132 @@ git clone https://github.com/Dzantemir/ESP8266-WiFi-MICROPHONE.git
 code ESP8266-WiFi-MICROPHONE/firmware
 
 # In VS Code:
-# 1. Copy the patched I2S driver into the SDK:
-#    cp i2s.c <IDF_PATH>/components/esp8266/driver/i2s.c
-# 2. Press F7 (Build)   — or Command Palette → "ESP8266-IDF: Build"
-# 3. Press F8 (Flash)   — or Command Palette → "ESP8266-IDF: Flash"
-# 4. Press F9 (Monitor) — or Command Palette → "ESP8266-IDF: Monitor"
+# 1. Press F7 (Build)   — or Command Palette → "ESP8266-IDF: Build"
+# 2. Press F8 (Flash)   — or Command Palette → "ESP8266-IDF: Flash"
+# 3. Press F9 (Monitor) — or Command Palette → "ESP8266-IDF: Monitor"
 ```
+
+> **I2S driver**: the patched driver ships as the `i2s_custom` component
+> (`firmware/components/i2s_custom/`). The project's top-level `CMakeLists.txt`
+> removes the SDK's `i2s.c` from the `esp8266` component automatically, so
+> **no manual SDK patch is needed**. If CMake cannot inspect the SDK component
+> sources it emits a warning; inspect the build to avoid linking two drivers.
 
 <details>
 <summary>📖 Manual build (without the VS Code extension)</summary>
 
 ```bash
-# Install ESP8266 RTOS SDK v3.4
-git clone --recursive https://github.com/espressif/ESP8266_RTOS_SDK.git
-cd ESP8266_RTOS_SDK && git checkout release/v3.4
-
-# Install toolchain: xtensa-lx106-elf (GCC 8.4.0)
-
-# Copy the patched I2S driver (REPLACE the SDK file)
-cp firmware/i2s.c $IDF_PATH/components/esp8266/driver/i2s.c
-
-# Build
-cd firmware
-export IDF_PATH=/path/to/ESP8266_RTOS_SDK
+# First set up ESP8266 RTOS SDK v3.4, its Python dependencies, IDF_PATH,
+# and the xtensa-lx106-elf toolchain as described in the SDK's setup guide.
+# Run the following from the directory containing the cloned project:
+cd ESP8266-WiFi-MICROPHONE/firmware
+idf.py menuconfig          # review sdkconfig before building
 idf.py build
-idf.py flash monitor
+idf.py -p YOUR_SERIAL_PORT flash monitor
 ```
 
 </details>
 
 > **MxR-malloc**: the custom heap allocator is enabled and configured under
-> the *MxR-Malloc* menu in `idf.py menuconfig`. The defaults (single flat
-> DRAM region, Wrap integration) work out of the box — no action needed for a
-> first build. Tune region splits / IRAM fallback only if you want to reduce
-> fragmentation under heavy allocation.
+> the *MxR-Malloc* menu in `idf.py menuconfig`. Its Kconfig defaults specify
+> seven DRAM size classes, Wrap integration and DRAM-first IRAM fallback.
+> Actual integration depends on the active `sdkconfig` and the linked SDK;
+> check the build and linker map for your configuration.
+
+> ⚠️ **`firmware/sdkconfig`**: the repository contains a `sdkconfig` from a
+> development build (48 kHz / PCM / AGC off / supervisor off, custom stacks,
+> MxR COMPAT, and TCP send timeout disabled). It is **not** the Kconfig default.
+> Review it with `idf.py menuconfig` before building; alternatively back it up
+> and remove it so Kconfig defaults are regenerated. Enable the TCP send
+> timeout before using TCP. COMPAT requires excluding the conflicting SDK heap
+> implementation; use WRAP or validate the final link. The file also contains
+> WiFi credentials: replace them and avoid publishing real secrets. Flashing
+> new firmware does not necessarily replace settings already saved in NVS.
 
 ### 2. Configure WiFi & Transport
 
 Connect to the ESP8266 UART (115200 baud) and send:
 
 ```
+AT
 AT+WIFI=YourWiFiSSID,YourWiFiPassword
 AT+RATE=48000
 AT+BITS=24
-AT+AGC=3              # 0=OFF 1=Studio 2=Podcast 3=Balanced 4=Fast 5=Noisy 6=Music 7=Limiter 8=Surveillance
-AT+XPORT=0            # 0=UDP (default), 1=TCP, 2=Raw 802.11 TX
-AT+HOTRESTART         # Apply changes without reboot
+AT+AGC=3
+AT+XPORT=0
+AT+RST
 ```
 
-If your SSID contains commas, use the quoted form:
+Send one command per line. This example selects Balanced AGC and UDP;
+`AT+XPORT=1` selects TCP. WiFi credentials are saved and a reconnect is
+requested in STA mode. `AT+RST` applies the transport setting at first setup.
+If RawTX is active or pending, WiFi reconfiguration can be rejected after
+saving; switch back to UDP/TCP and restart to use STA. If your SSID contains
+commas, use the quoted form:
 
 ```
 AT+WIFI="My,Home,Network","secret123"
 ```
 
+> **Applying changes**: audio settings (`AT+RATE`, `AT+BITS`, `AT+CH`,
+> `AT+CODEC`, `AT+GAIN`, `AT+AGC`, `AT+FMT`, `AT+TIMING`, `AT+WCH`) are saved
+> to NVS immediately and take effect on the next stream start. While a stream
+> is running, `AT+HOTRESTART` restarts the pipeline to apply them without a
+> reboot. In RawTX, changing `AT+WCH` during an active stream triggers WiFi
+> reinitialization on the next hot restart. If the channel was changed during
+> boot or before the first stream start, use `AT+RST` and verify the channel.
+> **All** `AT+XPORT` changes require `AT+RST`, including UDP↔TCP.
+> `AT+HOST` and `AT+PORT` also need `AT+RST`. `AT+STATUS` shows configured
+> and active transports separately. Some source comments mention hot-switching,
+> but the current `start_streaming()` keeps the active transport when the
+> saved selection differs; `AT+HOTRESTART` does not apply that change.
+
 <details>
 <summary>⚙️ Advanced: tune reliability features via menuconfig (optional)</summary>
 
-The firmware includes several reliability features that are **on by default**
-but can be tuned via `idf.py menuconfig` → **ADPCM Streamer Configuration**:
+The following features can be tuned via `idf.py menuconfig` → **ADPCM Streamer Configuration**:
 
-- **WiFi Boot Retry** — retry AP connection N times, then deep sleep + reboot.
+- **WiFi Boot Retry** — retry AP connection N times, then sleep + reboot.
   Tune: attempts (default 3), sleep duration (default 2 min), sleep mode
-  (deep vs soft).
+  (soft = default, no hardware mod; deep = lowest power, needs GPIO16 → RST).
+- **WiFi radio** — modem power-save mode (default `MAX_MODEM`; use `NONE` for
+  the lowest jitter on mains power), static-IP fallback after 8 s of DHCP
+  silence (same BSSID only), beacon-loss timeout (default 10 s).
 - **WiFi Reconnect Backoff** — runtime reconnect uses exponential backoff
   between `RECONNECT_BACKOFF_MIN_MS` (1 s) and `RECONNECT_BACKOFF_MAX_MS` (15 s).
 - **Supervisor Task** — software watchdog that resets the ESP on heap
   exhaustion, pipeline stall, or stack overflow. Tune: min heap (15 KB),
   stall timeout (15 s), check interval (2 s).
 - **TCP socket options** — TCP_NODELAY, keepalive (idle/interval/count),
-  SO_LINGER=0, per-frame send deadline (2500 ms), EAGAIN retry cap. All
-  enabled by default; the send timeout is hard-required (a `#warning` fires
-  if disabled).
-- **Battery Monitoring** — enable + tune critical/start/bad voltages,
-  divider ratio, ADC sampling, check interval, deep-sleep duration.
+  SO_LINGER=0, a frame-send deadline check (2500 ms), and EAGAIN retry cap.
+  The Kconfig defaults enable the socket timeout; disabling it produces a
+  `#warning`, not a hard build error. Enable it when using TCP.
+- **Battery Monitoring** (off by default) — enable only after checking the
+  divider voltage and calibrating its coefficient as described above.
 
-These defaults work well for most setups. Change them only if you experience
-false resets or need different behavior.
+These are Kconfig defaults, not guarantees of operation or the values in the
+checked-in development `sdkconfig`. Test the selected settings on your hardware.
 
 </details>
 
 ### 3. Start the Receiver
 
-Run `eassp_server.exe` on your Windows PC. The ESP8266 appears automatically:
+The repository contains the PowerBASIC source, not a checked-in executable.
+On Windows, open and compile `server/eassp_server.bas` with PowerBASIC 10 for
+Windows, keeping its `.inc` files, icon and manifest in `server/`. Then run the
+resulting `eassp_server.exe` on the same trusted network as the device. The
+server supports **UDP and TCP**, not RawTX. The ESP8266 should appear by
+UDP discovery:
 
 1. ✅ Check the checkbox next to the device
 2. ▶️ Click **Start Stream**
 3. 🔊 Audio plays through your speakers!
 
-The receiver auto-detects the transport mode from the device's INFO packet and
-opens a UDP socket or TCP connection accordingly.
+The receiver auto-detects UDP or TCP from the device's INFO packet and opens
+a UDP socket or TCP connection accordingly. Allow UDP discovery on port 3950
+and the selected stream port (5000+) through your firewall. RawTX needs a
+separate monitor-mode receiver on the same channel and does not use EASSP
+discovery.
 
 **Right-click** the ListView for a context menu:
 - **Start Stream / Stop Stream** — for checked devices
@@ -531,43 +655,83 @@ route each ESP8266 to a different cable. Each appears as a separate microphone.
 
 ### 5. Record (Optional)
 
-Click **DUMP** to record to WAV. Files auto-split at 1 GB and are named
-`dump_HHMMSS_<idx>.wav` (e.g. `dump_143022_1.wav`). Only the selected
-device is recorded; if nothing is selected, all devices are dumped (legacy).
+Select a **device row** (not just its checkbox), then click **DUMP** to record
+its stream. Files auto-split at 1 GB and are named `dump_HHMMSS_<idx>.wav`
+(e.g. `dump_143022_1.wav`) next to the executable. If no row is selected,
+data from all active streams can be written sequentially/interleaved into the
+same file, potentially in different formats: this is **not audio mixing** and
+can produce an invalid or unintelligible WAV.
+
+PCM dump writes the received PCM payload at its original bit depth; ADPCM is
+decoded to 16-bit PCM. The dump is before playback PLC/fade, and the WAV header
+uses the **nominal** sample rate, not the receiver's divider-based estimate.
+The startup skip occurs before the dump path. PCM payload is dumped before the
+receiver's late-packet discard, so it can include packets not played.
+
+---
+
+## Security and Privacy
+
+EASSP discovery/control and the audio stream have **no application-level
+authentication or encryption**. While streaming, the firmware checks the source
+IP for service commands, but IP addresses can be spoofed; when idle it accepts
+initial discovery/configuration from any host. RawTX broadcasts unencrypted
+802.11 frames. Use only on a trusted, isolated network, protect WiFi access,
+and do not expose service/audio ports to the internet. Treat microphone audio
+and saved WiFi credentials as sensitive.
+
+## Troubleshooting
+
+- **Device not discovered:** confirm UDP/TCP mode, the same LAN, WiFi credentials,
+  UDP 3950 firewall rules and that the AP permits client-to-client traffic.
+  `AT+STATUS` shows the current configuration; `AT+WIFI?` does not print the
+  password. Try **Add Device…** with the device IP and service port.
+- **No sound:** check 3.3 V/GND and I2S wiring, the selected L/R channel, the
+  Windows output device, and that the server started the stream. Try
+  `AT+CODEC=0` for ADPCM or `AT+CODEC=1` for PCM and apply the change.
+- **TCP stalls:** enable `STREAMER_TCP_SEND_TIMEOUT_MS_ENABLED` and review the
+  stop/deadline settings. The checked-in development `sdkconfig` disables it.
+- **RawTX not visible in the included receiver:** expected; use a separate
+  802.11 monitor-mode receiver tuned to the same permitted channel.
+- **Build/stream setup differs from this guide:** review `firmware/sdkconfig`
+  and saved NVS settings. Kconfig defaults are not necessarily active values.
 
 ---
 
 ## ⌨️ AT Command Reference
 
-Every parameter command also accepts a **query form** `AT+CMD?` that returns
-`+CMD:value`. Settings auto-save to NVS flash — there is no separate save
-command.
+Most parameter commands accept a **query form** `AT+CMD?` (see `AT+HELP`);
+responses can include descriptive text as well as values. Configuration settings
+auto-save to NVS flash on success — there is no separate save command. `AT+LOG`
+is temporary and is not stored in NVS. The parser is whitespace-tolerant (`AT+ RATE=16000`, `AT+RATE ?`,
+`AT+RATE= 16000`). `AT+HOTRESTART` only works while a stream is active —
+otherwise it returns `ERROR` and the saved values apply on the next start.
 
 | Command | Description | Example |
 |---------|-------------|---------|
 | `AT` | Check connection | `AT` |
-| `AT+RST` | Reboot device | `AT+RST` |
+| `AT+RST` | Reboot device (waits up to 5 s for an active stream to stop) | `AT+RST` |
 | `AT+GMR` | Show firmware/version | `AT+GMR` |
 | `AT+STATUS` | Full device status | `AT+STATUS` |
-| `AT+WIFI=ssid,pass` | Set WiFi (quoted form supported for commas) | `AT+WIFI="My,Net","pw"` |
+| `AT+WIFI=ssid,pass` | Set WiFi (quoted form supports commas; WPA2 password 8–63 characters or empty for an open network) | `AT+WIFI="My,Net","secret123"` |
 | `AT+HOST=name` | DHCP hostname (max 23 chars, restart to apply) | `AT+HOST=esp-mic` |
 | `AT+PORT=n` | Service/discovery port (restart required) | `AT+PORT=3950` |
-| `AT+TXPWR=n` | WiFi TX power (dBm, 0–20) | `AT+TXPWR=20` |
+| `AT+TXPWR=n` | WiFi TX power in dBm, 0 to the configured SDK maximum; query `AT+TXPWR?` | `AT+TXPWR=10` |
 | `AT+RATE=n` | Sample rate (Hz) | `AT+RATE=48000` |
 | `AT+BITS=n` | Bit depth (16 or 24) | `AT+BITS=24` |
 | `AT+CH=n` | Channel: 0=L, 1=R, 2=stereo | `AT+CH=0` |
 | `AT+CODEC=n` | 0=ADPCM, 1=PCM | `AT+CODEC=0` |
 | `AT+AGC=n` | AGC preset 0–8 (see below) | `AT+AGC=3` |
-| `AT+GAIN=n` | Fixed gain 0–64 (0=bypass) | `AT+GAIN=32` |
+| `AT+GAIN=n` | Fixed gain 0–64 (0=bypass, 32=+30 dB, 64=+36 dB) | `AT+GAIN=32` |
 | `AT+FMT=n` | 0=Philips I2S, 1=LSB | `AT+FMT=0` |
-| `AT+XPORT=n` | Transport: 0=UDP, 1=TCP, 2=RawTX | `AT+XPORT=1` |
+| `AT+XPORT=n` | Transport: 0=UDP, 1=TCP, 2=RawTX; `AT+RST` applies any change | `AT+XPORT=1` |
 | `AT+WCH=n` | WiFi channel 1–14 (RawTX only) | `AT+WCH=6` |
 | `AT+TIMING=sd,ws,bck` | I2S RX input delays (0–3 each) | `AT+TIMING=0,1,0` |
-| `AT+LOG=0-1` | Mute/restore ESP_LOG output | `AT+LOG=0` |
+| `AT+LOG=n` | Mute/restore ESP_LOG output (0/1) | `AT+LOG=0` |
 | `AT+BATT?` | Battery voltage & charge (if enabled) | `AT+BATT?` |
-| `AT+HOTRESTART` | Restart stream (apply changes) | `AT+HOTRESTART` |
-| `AT+FACTORY` | Factory reset | `AT+FACTORY` |
-| `AT+HELP` | Show all commands | `AT+HELP` |
+| `AT+HOTRESTART` | Restart the running stream to apply changes (no reboot) | `AT+HOTRESTART` |
+| `AT+FACTORY` | Factory reset (restores defaults, then reboots) | `AT+FACTORY` |
+| `AT+HELP` | Show command summary (`AT+LOG` is not listed) | `AT+HELP` |
 
 > **Tip**: `AT+LOG=0` mutes all `ESP_LOG` output on UART0, freeing UART
 > bandwidth for AT commands. Use `AT+LOG=1` to restore logging for debugging.
@@ -587,18 +751,19 @@ before TPDF dither.
 | 2 | Podcast | 50 | 15 | −18 dBFS | −42 dBFS | 1.0× | Smooth voice control |
 | 3 | Voice Balanced | 75 | 20 | −18 dBFS | −42 dBFS | 1.0× | Default, good for speech |
 | 4 | Voice Fast | 90 | 40 | −18 dBFS | −36 dBFS | 1.0× | Fast reaction for dynamic speech |
-| 5 | Noisy Room | 60 | 25 | −15 dBFS | −30 dBFS | 1.0× | High noise gate, cuts background |
+| 5 | Noisy Room | 60 | 25 | −15 dBFS | −30 dBFS | 1.0× | High gate threshold limits low-level boost |
 | 6 | Music | 15 | 60 | −12 dBFS | −60 dBFS | 1.0× | Slow attack (no transient squash), fast release |
-| 7 | Limiter | 100 | 5 | −6 dBFS | −60 dBFS | 1/64× | Peak limiting — can attenuate to −36 dB |
+| 7 | Limiter | 100 | 5 | −6 dBFS | −60 dBFS | 1/64× | Can attenuate to −36 dB; not a brick-wall limiter |
 | 8 | Surveillance | 95 | 80 | −12 dBFS | −60 dBFS | 1/64× | Aggressive, constant level for monitoring |
 
 - **Attack** = gain-drop speed when signal is loud (% per frame, higher = faster)
 - **Release** = gain-rise speed when signal is quiet (% per frame)
 - **Target** = desired output level in dBFS (lower = more headroom)
-- **Noise gate** = below this level, gain is frozen at 1× (prevents noise amplification)
+- **Noise gate** = below this envelope threshold, target gain is set to the
+  preset minimum and the actual gain moves toward it through smoothing
 - **Min gain** = floor the gain can drop to. `1.0×` (boost-only) for presets 1–6;
-  `1/64×` (−36 dB) for Limiter/Surveillance so they can truly *attenuate* peaks
-  instead of hard-clipping them (GROK-5 fix)
+  `1/64×` (−36 dB) for Limiter/Surveillance so they can attenuate; clipping
+  can still occur
 
 ---
 
@@ -613,20 +778,22 @@ This project prioritizes audio quality at every stage:
 | Parameter | Value |
 |-----------|-------|
 | Microphone | INMP441 (24-bit I2S MEMS) |
-| SNR | 61 dB SPL |
+| SNR | 61 dB(A), typical INMP441 datasheet figure [1](https://www.mouser.com/datasheet/2/400/INMP441-1112508.pdf) |
 | Sensitivity | −26 dBFS @ 94 dB SPL |
-| Bit depth | 24-bit (configurable to 16-bit) |
-| Sample rates | 8, 11.025, 16, 22.05, 32, 44.1, 48 kHz |
+| Capture depth | Firmware can be configured for 16 or 24 bits; INMP441 outputs 24-bit I2S |
+| Nominal firmware rates | 8, 11.025, 16, 22.05, 32, 44.1, 48 kHz; verify actual clocks and microphone compatibility |
 
 ### Processing Stage
 | Technique | Purpose |
 |-----------|---------|
 | TPDF Dithering | Linearizes quantizer, decorrelates error (24→16 bit) |
 | AGC | 9 presets with per-preset attack/release/target/noise gate/min-gain |
-| Gain Smoothing | Prevents zipper noise on gain changes |
-| IRAM Encoder | Zero flash cache stalls during WiFi SPI operations |
-| DMA Alignment | `samples_per_frame &= ~7` — eliminates SLC word-boundary artifacts |
+| Gain Smoothing | Reduces abrupt gain changes; audible artifacts remain possible |
+| IRAM Encoder | Encoder hot path placed in IRAM; final placement depends on the build |
+| DMA Alignment | Sample count aligned down to multiples of 8 (16-bit) or 4 (24-bit) |
 | I2S RX Timing | `AT+TIMING` — programmable input delays for skew compensation |
+| Frame Duration | Preferred 5–60 ms, with shorter fallback when needed; `STREAMER_MAX_FRAME_MS` defaults to 20 ms |
+| Buffer Placement | Byte/half-word buffers and DMA in DRAM; qualifying word-only buffers may use IRAM |
 
 ### DMA Alignment Fix
 
@@ -635,34 +802,57 @@ ESP8266 SLC (DMA) transfers data in 32-bit words. If `blocksize`
 descriptor boundaries loses or duplicates one sample per buffer — audible as
 periodic clicks at `sample_rate / dma_buf_len` Hz.
 
-The fix aligns `samples_per_frame` to a multiple of 8 (16-bit) or 4 (24-bit)
-in `main.c`, ensuring `blocksize ≡ 0 (mod 4)` and `want ≡ 0 (mod buf_size)`
-— zero clicks on all sample rates (8–48 kHz), both codecs.
+`pipeline.c` aligns `samples_per_frame` down to a multiple of 8 (16-bit) or 4
+(24-bit). `i2s_capture.c` derives the DMA buffer geometry from that count and
+may reduce it to fit its memory budget. Test the chosen rate, channel count
+and hardware rather than assuming every configuration is click-free.
+
+### Frame Duration
+
+At stream start the firmware tries `60, 50, 40, 30, 25, 20, 15, 10, 5 ms`
+from largest to smallest, subject to `STREAMER_MAX_FRAME_MS` (default **20 ms**),
+a 1400-byte limit for the **16-byte audio header plus payload**, the 128-sample
+DMA minimum and ADPCM's even-sample requirement. Receiver-side ADPCM caps are
+1920 compressed bytes for mono or 960 bytes **per channel** for stereo.
+
+If no preferred value fits, other integer durations, including values below
+5 ms, may be tried. RawTX also tries to meet an air-time budget; if no preferred
+value meets it, the code falls back to a DMA/MTU-safe choice and warns that
+packets may be dropped. `pipeline.c` aligns the sample count and recomputes the
+reported duration. If allocation or the DRAM pbuf check fails, the pipeline
+retries with shorter frames; if no usable geometry remains, stream start fails.
 
 ### ADPCM Details
-- IMA ADPCM (DVI4 / RFC 3551)
-- 4 bits per sample (8:1 compression vs 16-bit PCM)
-- Per-channel DVI4 header (predictor + step index)
-- Step table: 89 entries, index table: 16 entries
-- Encoder hot path in IRAM for deterministic timing
+- IMA ADPCM with DVI4-style, high-nibble-first packing; **custom wire format**,
+  not an RFC 3551/RTP-compatible stream. Each channel block starts with a
+  4-byte header: signed 16-bit predictor in **little-endian**, 8-bit step index,
+  and one zero reserved byte. Encoder state continues across blocks; each
+  header gives the decoder the starting state. Stereo sends left then right.
+- 4 coded bits per sample: 16 kHz mono is 64 kbps before headers, about 4:1
+  versus 16-bit PCM. With 20 ms frames this example is 160 coded bytes +
+  4 block-header bytes + 16 audio-header bytes = 180 bytes, or 72 kbps for
+  audio packets before UDP/IP/WiFi overhead.
+- Step table: 89 entries, index table: 16 entries; encoder hot path is placed
+  in IRAM when the build/link layout permits.
 
 ### PCM Details
-- 16-bit: 2 bytes/sample, direct passthrough
-- 24-bit: 3 bytes/sample (low 3 bytes of int32), bit-perfect
-- Stereo: interleaved L/R/L/R
-- No compression artifacts
+- 16-bit: 2 bytes/sample, copied after gain/AGC processing
+- 24-bit: 3 little-endian bytes/sample, packed from the processed int32 value
+  without a 24→16 dither step. This is not necessarily bit-identical to the
+  microphone input because AGC or fixed gain runs before packing.
+- Stereo: interleaved L/R/L/R; no lossy codec compression
 
 ### Clock Drift Fix (Receiver)
 
-ESP8266 I2S uses integer clock dividers from 160 MHz. At 44100 Hz, the actual
-capture rate is 43860 Hz (−0.545%). If the receiver opens WaveOut at the
-nominal 44100 Hz, the playback buffer drains faster than ESP fills it →
-underruns → periodic clicks in live mode.
+The firmware chooses integer dividers assuming a 160 MHz I2S source clock.
+For nominal 44100 Hz, its calculation gives approximately 43860 Hz (−0.545%).
+An unmatched capture/playback rate can cause buffer drift and underruns.
 
-The receiver's `EspActualRate()` function mirrors the firmware's
-`i2s_set_rate()` divider search (enumerates all divisor pairs) and opens
-WaveOut at the actual rate (43860 Hz). The Windows audio engine handles the
-final resample to the sound card's native rate.
+The receiver's `EspActualRate()` mirrors this divider search and requests the
+calculated rate from WaveOut; the Windows audio path may resample for the
+selected device. This is an **estimate**, not a measurement: confirm the clock,
+frame width and resulting sample rate on your hardware (see the hardware
+compatibility note above). The WAV dump still uses the nominal rate.
 
 </details>
 
@@ -675,12 +865,31 @@ final resample to the sound card's native rate.
 
 ### Service Port (UDP 3950, multi-port capable)
 
+Every service packet starts with an 8-byte header. The header and INFO's
+multi-byte fields use the ESP8266's native little-endian order; CONFIGURE's
+`stream_port` is big-endian (network byte order):
+
+```
+Offset  Field           Type     Description
+0       magic[2]        u8[2]    0xEA, 0x55
+2       version         u8       Protocol version (1)
+3       cmd             u8       Command byte (see below)
+4       seq             u16      Sequence number
+6       payload_len     u16      Payload length after header
+```
+
 | Command | Code | Direction | Description |
 |---------|------|-----------|-------------|
 | DISCOVER | 0x01 | Server→Device | Heartbeat / discovery (no payload) |
 | CONFIGURE | 0x02 | Server→Device | Start streaming to port (2-byte payload: stream_port u16) |
 | STOP | 0x03 | Server→Device | Stop streaming immediately (no payload) |
 | INFO | 0x81 | Device→Server | Status response (58-byte payload) |
+
+> While streaming, only the server that sent CONFIGURE may reset the watchdog
+> with DISCOVER — packets from other hosts are ignored. The longer write-up
+> [`docs/protocol.md`](docs/protocol.md) is **partly outdated**, including its
+> ADPCM RFC-compatibility, TCP packet-size limit and error-code claims. When it
+> conflicts with this README or the current firmware/server code, use the code.
 
 > **Protocol principle**: the receiver **never** dictates audio parameters.
 > CONFIGURE only tells the device *where* to send audio. The device is the
@@ -720,6 +929,18 @@ Offset  Field           Type     Description
 14      bits            u16      Bits per sample (16 or 24)
 ```
 
+Multi-byte audio-header fields use little-endian order. `bits` reports the
+configured **I2S capture depth**, including when the codec is ADPCM; ADPCM
+itself encodes at 4 bits/sample and is decoded to 16-bit PCM. `bitrate` is the
+nominal coded bitrate and excludes frame and network headers. Sequence numbers
+advance on successful transport sends, so pre-send drops do not necessarily
+produce a detectable sequence gap.
+
+The older `docs/protocol.md` lists a 1416-byte TCP maximum; current firmware
+caps the whole audio packet (header + payload) at **1400 bytes**. See the
+custom ADPCM block layout in [ADPCM Details](#adpcm-details); neither the
+header nor the UDP/TCP stream is RTP.
+
 ### TCP Framing
 
 TCP is a stream protocol (no message boundaries). Each audio frame is prefixed
@@ -727,12 +948,14 @@ with a 2-byte big-endian length:
 
 ```
 [u16 length BE][16-byte pkt_header][payload]
- length = 16 + payload_len  (≤ 16384, fits in u16)
+ length = 16 + payload_len  (length ≤ 1400 B, same ceiling as UDP)
 ```
 
-The receiver reads 2 bytes (length), then reads `length` bytes (frame). This
-preserves frame boundaries over TCP. The 16384-byte ceiling accommodates
-24-bit stereo 48 kHz / 20 ms frames (5776 B) that would exceed the UDP MTU.
+The 2-byte TCP prefix is **additional** to the 1400-byte audio-packet limit.
+The receiver reads the prefix and then `length` bytes. With `SO_SNDTIMEO`
+enabled, a blocked send can time out and the code closes the client; the
+listener can then accept a new connection. The frame deadline is checked before
+each `send()` rather than interrupting an already blocked call.
 
 ### On-the-Fly Format Switching
 
@@ -742,9 +965,11 @@ When the ESP8266 changes format via `AT+HOTRESTART`:
 3. Resets ADPCM decoder state
 4. Continues playing — no user intervention needed
 
-A real hot-restart is distinguished from the natural 65535→0 sequence wrap by
-checking: seq backward modular jump > 32768 **and** timestamp < 1000 ms **and**
-lastSeq > 1000.
+One hot-restart heuristic checks a backward modular sequence jump > 32768,
+timestamp < 1000 ms and lastSeq > 1000 to distinguish it from natural wrap.
+For earlier restarts the receiver also looks for a run of five consecutive
+backward packets near the beginning of a stream; these are heuristics, not
+proof of a restart.
 
 </details>
 
@@ -777,17 +1002,19 @@ pipeline:
          udp_stream.c    tcp_stream.c     rawtx_stream.c
 ```
 
-Each transport module is **fully independent** — own state, own header file,
-no shared variables, no `if (transport == ...)` branches. Adding a 4th
-transport requires only a new `.c` file + one entry in `stream_mode.c`.
-Shared socket-option boilerplate lives in `socket_util.c`.
+The transport modules keep their own state behind the ops table and share
+support code such as WiFi, service control and `socket_util.c`. Adding another
+transport also requires integrating its mode selection, build and configuration;
+the receiver must support its framing separately.
 
 ---
 
 ## 🛡️ Reliability & Auto-Recovery
 
-This project is designed for **unattended 24/7 operation**. Multiple layers of
-fault detection and recovery keep the system working even when things go wrong.
+The firmware and receiver include several fault-detection and recovery
+mechanisms. Their effectiveness depends on the configuration, hardware and
+network; continuous unattended operation should be validated for the intended
+deployment.
 
 ### Supervisor Task (Software Watchdog)
 
@@ -801,32 +1028,69 @@ The **supervisor task** (low priority, runs when idle) checks every 2 s:
 | Check | Threshold | What it catches |
 |-------|-----------|-----------------|
 | Free heap | < 15 KB | TIME_WAIT leak, pbuf leak, heap fragmentation death spiral |
-| Pipeline liveness | I2S + TX counters stalled 15 s | Deadlocked mutex, sendto timeout loop, orphaned task |
+| Pipeline liveness | Both counters unchanged at a check after the 15 s startup grace | Possible deadlocked or stalled pipeline |
 | TX stalled, I2S active | TX not sending 15 s, I2S reading | TX task stuck in send(), transport not ready |
-| Stack high-water | < 256 bytes | Stack overflow (would corrupt heap or crash erratically) |
+| TX task gone | handle `NULL` for 3 s while streaming | TX task exited or was force-deleted |
+| TX dropping | > 200 consecutive drops with 0 successes, or > 500 after it worked | Transport dead (no client / WiFi wedge) |
+| I2S stalled, TX active | I2S not advancing 15 s | I2S task wedged while TX recycles old buffers |
+| Stack high-water | < 256 bytes | Warns of low remaining pipeline-task stack before a possible overflow |
+
+The liveness checks start one stall timeout (15 s) after stream start, and a
+TCP client that has not connected yet is not treated as a stall.
 
 If any check fails: log the reason → `esp_restart()` → clean reboot.
 Configurable via menuconfig.
 
-### WiFi Boot Retry + Deep Sleep + Runtime Backoff
+### WiFi Boot Retry + Sleep + Runtime Backoff
 
 On boot, the ESP tries to connect to the AP multiple times. If all attempts
-fail, it enters deep sleep, then reboots and retries. At runtime, lost
-connections use exponential backoff.
+fail, it sleeps, then reboots and retries. At runtime, lost connections use
+exponential backoff.
 
 ```
 Boot → WiFi init → Attempt 1/3 (15s timeout)
                          ├─ Success → normal operation
                          └─ Fail → Attempt 2/3 → ... → Fail
-                                    └─ DEEP SLEEP 2 min → reboot → repeat
+                                    └─ SLEEP 2 min → reboot → repeat
 
 Runtime drop → reconnect backoff 1s → 2s → 4s → ... → 15s (cap)
 ```
 
 - **Only for UDP (0) and TCP (1)**. RawTX (2) doesn't use AP association.
-- **Deep sleep** (default): requires GPIO16 (XPD_DCDC) connected to RST.
+- **Soft sleep** (default, `STREAMER_WIFI_BOOT_SLEEP_MODE=1`):
+  `vTaskDelay` + `esp_restart()`. Works without any hardware mod.
+- **Deep sleep** (`=0`): requires GPIO16 (XPD_DCDC) connected to RST.
   Lowest power. On wake, ESP reboots and runs `app_main` from scratch.
-- **Soft sleep**: `vTaskDelay` + `esp_restart()`. Works without hardware mod.
+
+### WiFi Radio Behaviour
+
+The current `wifi_sta.c` sets the country to `RU` with automatic policy in
+STA mode and to `JP` with manual policy in RawTX mode. `AT+WCH` accepts 1–14
+but does **not** establish that a channel or transmit power is legal at your
+location. Check the actual country configuration, local regulations, channel
+and power before operating; do not assume the hard-coded settings are suitable
+for your region.
+
+- **Modem power save** — `STREAMER_WIFI_PS_MODE`: `MAX_MODEM` (default, lowest
+  power, RX/TX bunched around DTIM), `MIN_MODEM`, or `NONE` (radio always on,
+  lowest jitter — best for mains-powered streamers).
+- **Static-IP fallback** — after association the device always waits for DHCP.
+  If no lease arrives within `STREAMER_WIFI_DHCP_FALLBACK_MS` (8 s) *and* the
+  cached lease came from the same BSSID, the last IP/mask/gateway is applied
+  statically. While idle on the static address, DHCP is retried every 10 min.
+  Set to `0` for DHCP-only.
+- **Beacon-loss timeout** — `STREAMER_WIFI_INACTIVE_TIME_S` (10 s): the station
+  drops the AP when no beacon is received for that long, and the reconnect
+  logic takes over.
+
+### Service-Port Watchdog
+
+While streaming, the device expects a DISCOVER heartbeat from the server
+(every 3 s). If none arrives within `STREAMER_SVC_WATCHDOG_TIMEOUT_MS` (15 s),
+the stream stops itself with error `WATCHDOG` and idle announcements resume.
+DISCOVER packets from other source IPs are ignored while streaming. This is a
+best-effort filter, **not authentication**: source IPs can be spoofed and idle
+discovery/configuration accepts any sender.
 
 ### TCP Hardening
 
@@ -834,16 +1098,22 @@ Runtime drop → reconnect backoff 1s → 2s → 4s → ... → 15s (cap)
   pre-connected clients when reusing the listening socket (was leaking
   ~8 KB pbuf per killed connection → heap exhaustion after 3–4 stop/start cycles).
 - **SO_LINGER=0** on client sockets: RST close skips TIME_WAIT entirely.
-- **Per-frame send deadline** (`TCP_FRAME_SEND_DEADLINE_MS` = 2500 ms): bounds
-  the total wall-clock time to send one complete frame (partial sends +
-  EAGAIN retries combined), so a slow-reader client can't hold the send mutex
-  indefinitely.
-- **EAGAIN retry cap** (`TCP_EAGAIN_MAX_RETRIES` = 0): one send attempt per
-  call — total worst-case send time stays under the stream stop timeout.
-- **Cross-validation**: `#error` in `board_config.h` enforces
-  `stop_timeout > send_timeout × (retries+1)` and `stop_timeout > frame_deadline`,
-  so `stop_streaming()` can never force-delete the TX task while it still
-  holds the send mutex.
+- **Frame-send deadline check** (`TCP_FRAME_SEND_DEADLINE_MS` = 2500 ms):
+  checks elapsed time before each send, including after partial sends. A
+  blocking `send()` already in progress can finish **after** that deadline.
+- **EAGAIN retry cap** (`STREAMER_TCP_EAGAIN_MAX_RETRIES` = 0): do not retry
+  an EAGAIN/EWOULDBLOCK result. Successful partial writes can still require
+  multiple `send()` calls, so this does not mean one call per frame.
+- **Audio packet ceiling** (`TCP_MAX_PAYLOAD` = 1400 B): header + payload has
+  the same cap as UDP; oversized packets are rejected, not truncated.
+- **Blocking send** with `SO_SNDTIMEO`: backpressure reaches the task queues.
+  Disabling the timeout produces a `#warning`, not a compile error; an
+  individual call can otherwise block indefinitely.
+- **Cross-validation**: `board_config.h` checks `stop_timeout > send_timeout ×
+  (retries+1)`, `stop_timeout > frame_deadline`, and
+  `frame_deadline > send_timeout`. These checks do **not** guarantee clean
+  shutdown: teardown tries to abort a blocked send and reboots if a pipeline
+  task has to be force-deleted.
 
 ### BWSOLA Packet-Loss Concealment (Receiver)
 
@@ -872,35 +1142,41 @@ A 256 KB per-device ring absorbs WiFi jitter. The target depth is **grow-only**:
 | Refill after underrun | 80 ms | faster recovery, accepts bursty WiFi |
 | Adaptive ceiling | 200 ms | grows +20 ms every 30 s if underruns persist |
 
-On **overflow** (network faster than sound card), the oldest bytes are dropped
-and the newest audio is kept — no packet drop, no re-prebuffer chaos. On
-**underrun**, one silence frame is injected and the consumer pauses until the
-ring refills to the 80 ms threshold.
+On **ring overflow**, the oldest bytes are dropped to make room for new audio.
+On **underrun**, a silence frame is injected and the consumer pauses until the
+ring reaches its refill threshold. Other paths can also drop packets.
 
-### Burst-Submit Prebuffer (Click-Free Startup)
+**Latency catch-up**: after a WiFi stall the network can deliver a burst of
+queued packets (seen in the field: ~7 s of audio within 1 s). When the ring
+holds more than `LATENCY_CATCHUP_MS` (500 ms) *and* at least twice the adaptive
+ceiling, the oldest whole frames are dropped until the total depth (ring +
+WaveOut queue) approaches the target. The cut can cause an audible artifact.
+
+### Burst-Submit Prebuffer
 
 The prebuffer does **not** call `waveOutWrite` per frame during fill — instead
 it marks buffers ready and, once the jitter target is reached, **burst-submits
-all ready buffers at once**. WaveOut sees a full queue from the very first
-moment, eliminating underrun during the critical startup window.
+all ready buffers at once**. This aims to reduce underruns during startup,
+but it does not guarantee gap-free playback.
 
-Overflow (all 16 buffers INQUEUE) is no longer falsely counted as underrun —
-the packet is simply dropped (the network is ahead, losing one frame is fine).
+If all 16 WaveOut buffers are in queue, the receiver treats this separately
+from underrun and can drop a packet.
 
 ### Startup Click Suppression
 
-The first second of audio after stream start is skipped (INMP441 startup
-transient + stale I2S DMA), then a 1 s **raised-cosine fade-in**
-(`0.5 × (1 − cos(π·progress))`) ramps the gain — zero slope at both ends,
-no derivative-discontinuity click.
+Approximately the first second of audio after stream start is skipped to
+avoid startup transients and stale I2S DMA. A 1 s **raised-cosine fade-in**
+(`0.5 × (1 − cos(π·progress))`) is then applied to 16-bit playback only.
+It reduces abrupt transitions but does not guarantee click-free audio.
 
 ### Sleep/Wake Recovery (Receiver)
 
 When the PC enters sleep/standby and wakes:
 
-1. **PBT_APMSUSPEND**: immediately flag WaveOut reopen (closes TCP socket
-   before the network stack goes down).
-2. **PBT_APMRESUMEAUTOMATIC / SUSPEND**: 2 s debounce timer, then reopen.
+1. **PBT_APMSUSPEND**: flag WaveOut/TCP reopen for the audio thread; the
+   event does not synchronously guarantee that TCP is closed before sleep.
+2. **PBT_APMRESUMEAUTOMATIC / PBT_APMRESUMESUSPEND**: 2 s debounce timer,
+   then request reopen.
 3. **WM_DEVICECHANGE** (HDMI/USB audio re-init): same 2 s debounce.
 4. Reopen path: close dead TCP socket → reconnect → reset pipeline state
    (ADPCM predictors, ring, seq tracking, PLC, skip/fade) → reopen WaveOut
@@ -916,27 +1192,34 @@ sources (power + devicechange + waveOutWrite error) fire simultaneously.
 The firmware ships with **MxR-malloc**, a custom heap allocator that
 replaces the ESP8266 RTOS SDK's default heap. It lives in
 `firmware/components/mxr_malloc/` and is configured under the *MxR-Malloc*
-menu in `idf.py menuconfig`.
+menu in `idf.py menuconfig`. The component is byte-identical to the standalone
+[MXR-MALLOC](https://github.com/Dzantemir/MXR-MALLOC) repository, where the
+full documentation lives.
 
 ### Why a custom allocator?
 
-The SDK's heap is a simple first-fit allocator that fragments badly under the
-bursty allocation pattern of an audio pipeline (variable-size frames, frequent
-alloc/free, IRAM-critical encoders). MxR-malloc improves on this with:
+An audio pipeline makes allocations of different sizes and may use both DRAM
+and IRAM. MxR-malloc offers the following policies and diagnostics; compare
+fragmentation and performance on the actual workload before drawing conclusions:
 
-- **8-byte descriptors** (vs. the SDK's larger block headers) → less overhead
+- **8-byte out-of-band descriptors** — no in-band block header or coalescing
+  pass; pointer lookup uses binary search, while table movement can be linear
+- **Size-class regions**: 7 DRAM + 7 IRAM-fallback regions by default; small
+  allocations normally use their own class, with guarded cross-region fallback
 - **Best-fit** allocation with an early-exit heuristic (accept a gap if waste
   ≤ 25% of the request) → smaller fragmentation
 - **Anti-sliver** expansion: if the leftover after carving a block is smaller
   than `MXR_MIN_SLICE_BYTES`, the block is expanded to fill the whole gap
   (no unusable fragments)
-- **Cross-region fallback**: DRAM ↔ IRAM with configurable guards
-  (conservative 50% / moderate 75% / aggressive 90% / all 100%) — a request
-  that doesn't fit in its home region can spill into the other, bounded by a
-  guard so one region isn't starved
+- **Cross-region fallback** within each arena, with configurable guards
+  (conservative 50% / moderate 75% / aggressive 90% / all 100%), plus a
+  separate DRAM-to-IRAM fallback for eligible capability requests
 - **IRAM EXEC zone reserve**: executable allocations are isolated into a
   reserved IRAM zone; non-exec 32-bit allocations can use IRAM fallback but
   not the EXEC zone
+- **DRAM-only default policy** (`MXR_DEFAULT_DRAM_ONLY=y`): ordinary
+  `malloc`/`calloc`/`realloc`/`zalloc` request `8BIT` + `32BIT`, so they can
+  never land in IRAM, where byte accesses trap into the SDK exception handler
 - **Up to 32 DRAM + 32 IRAM-fallback regions**, configured as a
   comma-separated `"<bytes>-<percent>%"` string (e.g. `"4-25%,64-50%,512-25%"`)
 
@@ -944,9 +1227,9 @@ alloc/free, IRAM-critical encoders). MxR-malloc improves on this with:
 
 | Mode | How it hooks in | When to use |
 |------|-----------------|-------------|
-| **Wrap** (default) | `--wrap=heap_caps_*`, `malloc`/`free`/`calloc`/`realloc`/`zalloc`, `esp_get_free_heap_size` | Drop-in — existing code works unchanged |
-| **Compat** | ESP heap compatibility layer (`heap_caps_*` shims) | Selective use via `mxr_malloc_caps()` |
-| **Port** | Defines `malloc`/`free`/… directly | Maximum control; requires excluding newlib libc symbols |
+| **Wrap** (Kconfig default) | Linker wraps selected `_heap_caps_*`, libc and heap-query symbols | Verify wrap flags and final ELF for the target SDK |
+| **Compat** | Defines `heap_caps_*` directly | Exclude conflicting SDK heap implementation |
+| **Port** | Defines heap APIs and `malloc`/`free`/… directly | Exclude conflicting SDK heap and libc implementations |
 
 ### Diagnostics
 
@@ -959,8 +1242,9 @@ mxr_get_status(&s);
 mxr_dump();   // full region dump to log
 ```
 
-The defaults (single flat DRAM region, Wrap mode) work out of the box — no
-configuration needed for a first build.
+Kconfig defaults are 7 DRAM size classes, Wrap mode, DRAM-first IRAM fallback
+and DRAM-only ordinary allocations. The checked-in `sdkconfig` overrides some
+of these; see [Quick Start](#-quick-start) before building.
 
 ---
 
@@ -974,7 +1258,8 @@ ESP8266-WiFi-MICROPHONE/
 ├── server.jpg                     # EASSP Server screenshot
 │
 ├── firmware/                      # ESP8266 firmware (ESP8266 RTOS SDK v3.4)
-│   ├── CMakeLists.txt             # Project definition
+│   ├── CMakeLists.txt             # Project definition (drops SDK i2s.c, uses i2s_custom)
+│   ├── sdkconfig                  # ⚠️ a development build's config, not the defaults — see Quick Start
 │   │
 │   ├── components/
 │   │   ├── mxr_malloc/            # MxR-malloc custom heap allocator
@@ -984,18 +1269,19 @@ ESP8266-WiFi-MICROPHONE/
 │   │   |   ├── mxr_heap_wrap.c    # Wrap-mode hooks (--wrap=heap_caps_*)
 │   │   |   ├── mxr_heap_compat.c  # ESP heap compat layer
 │   │   |   ├── mxr_heap_port.c    # Port-mode (direct malloc/free)
-│   │   |   └── include/mxr_malloc.h
+│   │   |   ├── include/mxr_malloc.h
+│   │   |   └── ld/mxr_sections.lf # .bss.mxriram → SDK .iram0.bss mapping
 │   │   |
-|   |   └── i2s_custom/
-|   |       ├── CMakeLists.txt
-|   |       ├── i2s.c
-|   |       └── include/driver/i2s.h
-|   |
+│   │   └── i2s_custom/            # Patched I2S driver (replaces the SDK one)
+│   │       ├── CMakeLists.txt
+│   │       ├── i2s.c
+│   │       └── include/driver/i2s.h
+│   │
 │   └── main/
 │       ├── CMakeLists.txt
 │       ├── Kconfig.projbuild      # menuconfig options
 │       ├── main.c                 # app_main + WiFi boot retry
-│       ├── pipeline.c             # start/stop_streaming + 4 pipeline tasks + pools
+│       ├── pipeline.c             # start/stop_streaming + 3 active tasks + pools
 │       ├── supervisor.c           # software watchdog (heap/stall/stack)
 │       ├── stream_control.c       # streaming_* API + EventGroup
 │       ├── stream_mode.c          # Transport vtable (UDP/TCP/RawTX ops)
@@ -1013,10 +1299,11 @@ ESP8266-WiFi-MICROPHONE/
 │       ├── tpdf_dither.c          # TPDF dithering
 │       ├── socket_util.c          # shared setsockopt helpers
 │       ├── battery.c              # optional TOUT ADC battery monitoring
+│       ├── tx_stall.c             # present but not registered in the build
 │       └── include/               # Header files
 │           ├── board_config.h         # thin aggregator (R3-C)
 │           ├── board_audio.h          # audio params + AGC presets + I2S
-│           ├── board_wifi.h           # WiFi defaults + boot retry + backoff
+│           ├── board_wifi.h           # WiFi defaults + PS mode + DHCP fallback + boot retry
 │           ├── board_network.h        # service port + transport + TCP tuning
 │           ├── board_tasks.h          # task priorities/stacks + supervisor
 │           ├── board_battery.h        # battery monitoring constants
@@ -1031,7 +1318,7 @@ ESP8266-WiFi-MICROPHONE/
 │           ├── agc.h / adpcm_encoder.h / tpdf_dither.h / i2s_capture.h
 │           ├── wifi_sta.h / svc_port.h / at_cmd.h / at_internal.h
 │           ├── socket_util.h / battery.h
-│           └── rawtx_stream.h
+│           └── tx_stall.h             # LMAC data-TX wedge detector (not in build)
 │
 ├── server/                        # Windows receiver (PowerBASIC 10)
 │   ├── eassp_server.bas           # PBMAIN, single-instance mutex, dialog
@@ -1065,17 +1352,18 @@ ESP8266-WiFi-MICROPHONE/
 
 ## ⚙️ menuconfig Options
 
-All options live under `idf.py menuconfig` → **ADPCM Streamer Configuration**
-(and the separate **MxR-Malloc** menu). Key options:
+Key Kconfig defaults under `idf.py menuconfig` → **ADPCM Streamer
+Configuration** (and the separate **MxR-Malloc** menu) are shown below. The
+checked-in `sdkconfig` and existing NVS values may override them.
 
 ### Audio
 
 | Option | Default | Description |
 |--------|:-------:|-------------|
-| `STREAMER_SAMPLE_RATE` | 16000 | 8k / 11.025k / 16k / 22.05k / 32k / 44.1k / 48k |
+| `STREAMER_AUDIO_SAMPLE_RATE` | 16000 | 8k / 11.025k / 16k / 22.05k / 32k / 44.1k / 48k |
 | `STREAMER_I2S_BITS_PER_SAMPLE` | 24 | 16 or 24 |
 | `STREAMER_I2S_COMM_FORMAT` | Philips | Philips I2S or LSB-justified |
-| `STREAMER_AUDIO_CHANNELS` | Left | Left / Right / Stereo |
+| `STREAMER_AUDIO_CHANNELS` / `STREAMER_I2S_CHANNEL_FORMAT` | 1 / Left | Left / Right / Stereo |
 | `STREAMER_AUDIO_CODEC` | ADPCM | ADPCM or PCM |
 | `STREAMER_AUDIO_GAIN` | 32 | 0 (bypass) / 8 / 16 / 32 / 48 / 64 |
 | `STREAMER_AGC_MODE` | Voice Balanced | OFF → Surveillance (9 presets) |
@@ -1098,7 +1386,7 @@ All options live under `idf.py menuconfig` → **ADPCM Streamer Configuration**
 | `STREAMER_BATT_CRITICAL_MV` | 3700 | Below → deep sleep (mV) |
 | `STREAMER_BATT_START_MV` | 3900 | Below on boot → don't start (mV) |
 | `STREAMER_BATT_BAD_MV` | 2500 | Below → reading invalid (mV) |
-| `STREAMER_BATT_DIVIDER_RATIO` | 5711 | R1=100k, R2=33k calibration |
+| `STREAMER_BATT_DIVIDER_RATIO` | 5711 | ADC conversion coefficient; calibrate for the actual safe divider |
 | `STREAMER_BATT_ADC_SAMPLES` | 15 | ADC samples averaged per reading |
 | `STREAMER_BATT_ADC_DELAY_MS` | 50 | Delay between ADC samples (ms) |
 | `STREAMER_BATT_CHECK_MIN` | 1 | Check interval during operation (min) |
@@ -1116,10 +1404,13 @@ All options live under `idf.py menuconfig` → **ADPCM Streamer Configuration**
 | `STREAMER_WIFI_CONNECT_TIMEOUT_MS` | 15000 | Per-attempt connect timeout |
 | `STREAMER_WIFI_RECONNECT_BACKOFF_MIN_MS` | 1000 | Runtime reconnect backoff start |
 | `STREAMER_WIFI_RECONNECT_BACKOFF_MAX_MS` | 15000 | Runtime reconnect backoff cap |
-| `STREAMER_WIFI_BOOT_RETRY_ENABLED` | y | Retry + deep sleep on boot failure |
+| `STREAMER_WIFI_PS_MODE` | MAX_MODEM | Modem power save: `NONE` / `MIN_MODEM` / `MAX_MODEM` |
+| `STREAMER_WIFI_DHCP_FALLBACK_MS` | 8000 | Static-IP fallback after DHCP silence (0 = off) |
+| `STREAMER_WIFI_INACTIVE_TIME_S` | 10 | Beacon-loss timeout (s), min 3 |
+| `STREAMER_WIFI_BOOT_RETRY_ENABLED` | y | Retry + sleep on boot failure |
 | `STREAMER_WIFI_BOOT_RETRY_ATTEMPTS` | 3 | Attempts before sleep |
-| `STREAMER_WIFI_BOOT_SLEEP_MINUTES` | 2 | Deep sleep duration (min) |
-| `STREAMER_WIFI_BOOT_SLEEP_MODE` | 0 | 0=deep sleep, 1=soft sleep |
+| `STREAMER_WIFI_BOOT_SLEEP_MINUTES` | 2 | Sleep duration (min) |
+| `STREAMER_WIFI_BOOT_SLEEP_MODE` | 1 | 0=deep sleep (GPIO16→RST), 1=soft sleep |
 
 ### Service Port (EASSP)
 
@@ -1127,8 +1418,8 @@ All options live under `idf.py menuconfig` → **ADPCM Streamer Configuration**
 |--------|:-------:|-------------|
 | `STREAMER_SVC_PORT` | 3950 | Discovery/service UDP port |
 | `STREAMER_SVC_WATCHDOG_TIMEOUT_MS` | 15000 | Stop if no DISCOVER heartbeat |
-| `STREAMER_SVC_INFO_INTERVAL_MS` | 1000 | INFO announce interval |
-| `STREAMER_SVC_ANNOUNCE_ENABLED` | n | Broadcast announcements |
+| `STREAMER_SVC_INFO_INTERVAL_MS` | 1000 | Periodic INFO interval while streaming |
+| `STREAMER_SVC_ANNOUNCE_ENABLED` | y | Broadcast announcements when idle |
 | `STREAMER_SVC_ANNOUNCE_MIN_MS` | 1000 | Announce jitter min |
 | `STREAMER_SVC_ANNOUNCE_MAX_MS` | 5000 | Announce jitter max |
 | `STREAMER_SVC_RECV_BUF_SIZE` | 256 | Receive buffer size |
@@ -1164,12 +1455,14 @@ All options live under `idf.py menuconfig` → **ADPCM Streamer Configuration**
 
 | Option | Default | Description |
 |--------|:-------:|-------------|
-| `STREAMER_UDP_RECEIVE_TIMEOUT_MS_ENABLED` | y | UDP SO_RCVTIMEO |
+| `STREAMER_UDP_RECEIVE_TIMEOUT_MS_ENABLED` | n | UDP SO_RCVTIMEO |
 | `STREAMER_UDP_RECEIVE_TIMEOUT_MS` | 2000 | UDP receive timeout |
-| `STREAMER_UDP_SEND_TIMEOUT_MS_ENABLED` | y | UDP SO_SNDTIMEO |
+| `STREAMER_UDP_SEND_TIMEOUT_MS_ENABLED` | n | UDP SO_SNDTIMEO |
 | `STREAMER_UDP_SEND_TIMEOUT_MS` | 2000 | UDP send timeout |
-| `STREAMER_TCP_SEND_TIMEOUT_MS_ENABLED` | y | TCP SO_SNDTIMEO (**required**) |
+| `STREAMER_TCP_SEND_TIMEOUT_MS_ENABLED` | y | Enable TCP SO_SNDTIMEO (recommended; disabled emits a warning) |
 | `STREAMER_TCP_SEND_TIMEOUT_MS` | 2000 | TCP send timeout |
+| `STREAMER_TCP_EAGAIN_MAX_RETRIES` | 0 | EAGAIN retries after the first attempt (0–5) |
+| `STREAMER_TCP_FRAME_SEND_DEADLINE_MS` | 2500 | Whole-frame send budget; must be > send timeout and < stop timeout |
 | `STREAMER_TCP_NODELAY_ENABLED` | y | Disable Nagle (low-latency) |
 | `STREAMER_TCP_KEEPALIVE_ENABLED` | y | TCP keepalive on client sockets |
 | `STREAMER_TCP_KEEPIDLE` | 10 | Seconds before first probe |
@@ -1183,22 +1476,34 @@ All options live under `idf.py menuconfig` → **ADPCM Streamer Configuration**
 |--------|:-------:|-------------|
 | `STREAMER_SUPERVISOR_ENABLED` | y | Software watchdog |
 | `STREAMER_TASK_STACK_SUPERVISOR` | 2048 | Supervisor task stack |
-| `STREAMER_TASK_PRIO_SUPERVISOR` | 1 | Supervisor priority (MUST be low) |
+| `STREAMER_TASK_PRIO_SUPERVISOR` | 1 | Supervisor priority (a low value is recommended) |
 | `STREAMER_SUPERVISOR_MIN_HEAP` | 15360 | Min free heap before reset (bytes) |
 | `STREAMER_SUPERVISOR_STALL_TIMEOUT` | 15000 | Pipeline stall timeout (ms) |
 | `STREAMER_SUPERVISOR_MIN_STACK` | 256 | Min free stack before reset (bytes) |
 | `STREAMER_SUPERVISOR_CHECK_INTERVAL` | 2000 | Check interval (ms) |
+
+### Fine Tuning (advanced)
+
+| Option | Default | Description |
+|--------|:-------:|-------------|
+| `STREAMER_MAX_FRAME_MS` | 20 | Upper bound (5–60 ms); preferred durations are tried first, with fallback and shorter retries as needed |
 
 ### MxR-Malloc
 
 Configured under the separate **MxR-Malloc** menu. Key options: max DRAM/IRAM
 descriptors, descriptor table placement, integration mode (Wrap/Compat/Port),
 region configuration, anti-sliver, best-fit early-exit, cross-region fallback
-guards. Defaults work out of the box.
+guards. Review the active configuration and validate the final link on your
+SDK version.
 
-> **Important**: `CONFIG_LWIP_SO_REUSE=y` must be set in sdkconfig
-> (Component config → LWIP → Enable SO_REUSEADDR option) for TCP transport to
-> work across stop→start cycles.
+> **TCP**: `CONFIG_LWIP_SO_REUSE=y` (Component config → LWIP → Enable
+> SO_REUSEADDR) sets `SO_REUSEADDR` on the listening socket. It is optional —
+> the listener is persistent across stop→start cycles — but recommended.
+
+> **Build-time cross-validation**: `board_config.h` rejects some unsafe
+> combinations, such as incompatible TCP timeouts and battery thresholds.
+> `main/CMakeLists.txt` also emits warnings for suspicious settings, including
+> an I2S task priority not higher than the encoder task priority.
 
 ---
 
