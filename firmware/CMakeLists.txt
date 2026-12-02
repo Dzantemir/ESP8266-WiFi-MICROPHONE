@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.5)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
-set(EXCLUDE_COMPONENTS lwip)
+
 #message(STATUS "MXR_DEBUG: _link_flags = [-T${CMAKE_CURRENT_SOURCE_DIR}/ld/esp8266.project.ld.in]")
 #get_target_property(_link_flags ${COMPONENT_LIB} INTERFACE_LINK_LIBRARIES)
 
@@ -17,8 +17,9 @@ set(EXCLUDE_COMPONENTS lwip)
 #        INTERFACE_LINK_LIBRARIES "${_link_flags}"
 #    )
 #endif()
-
 project(esp-adpcm-streamer)
+
+
 
 get_target_property(_esp8266_srcs __idf_esp8266 SOURCES)
 
