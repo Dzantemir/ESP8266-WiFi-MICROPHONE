@@ -19,7 +19,7 @@ GND  (Ground) -> GND
 
 ### Notes
 
-- **GPIO12 (MTDI)**: This pin is also used as a boot strapping pin. Make sure it has a 100k pulldown resistor to GND to ensure correct boot mode. The INMP441 data line is high-impedance when not actively sending data, so the pulldown won't affect audio.
+- **GPIO12 (MTDI)**: GPIO12 is **not** an ESP8266 boot-mode strapping pin (that applies to some ESP32 variants). For normal flash boot, GPIO0 and GPIO2 must be HIGH and GPIO15 LOW. A weak pulldown (e.g. 100 kΩ) on the mic's SD line is optional — it only avoids a floating input when the microphone is not driving the line; it is not needed to select the boot mode.
 - **3.3V power**: The INMP441 requires clean 3.3V power. Add a 0.1uF ceramic capacitor between VDD and GND, placed as close to the microphone as possible.
 - **L/R pin**: Connect to GND for left channel, to VDD for right channel. The ESP8266 I2S driver is configured to capture only the selected channel.
 - **Wire length**: Keep I2S wires short (< 10cm) to minimize noise. Longer wires may require shielded cable.
@@ -35,12 +35,15 @@ The ESP8266 uses several pins for boot mode selection. Make sure your microphone
 
 | GPIO | Boot Function     | Safe to use? |
 |------|-------------------|--------------|
-| 0    | Boot mode         | Avoid (used for flashing) |
-| 2    | Boot mode         | OK (has pullup on most boards) |
-| 12   | Flash voltage     | OK with pulldown (INMP441 SD) |
+| 0    | Boot mode (HIGH)  | Avoid (used for flashing) |
+| 2    | Boot mode (HIGH)  | OK (has pullup on most boards) |
+| 12   | — (not a strapping pin on ESP8266) | OK (INMP441 SD) |
 | 13   | -                 | OK (INMP441 SCK) |
 | 14   | -                 | OK (INMP441 WS) |
-| 15   | Boot mode         | Avoid (must be LOW at boot) |
+| 15   | Boot mode (LOW)   | Avoid (must be LOW at boot) |
+
+For normal flash boot: GPIO0 = HIGH, GPIO2 = HIGH, GPIO15 = LOW. See
+[Espressif's boot-mode guide](https://docs.espressif.com/projects/esptool/en/latest/esp8266/advanced-topics/boot-mode-selection.html).
 
 ### Optional: Battery Monitoring
 
@@ -165,7 +168,7 @@ absorbs noise without creating back-EMF.
  │         │            │ L/R──GND │
  └────┬────┘            └────┬─────┘
       │                      │
-      │    100kΩ pulldown    │
+      │  100kΩ pulldown (opt)│
       ├──[ 100k ]──GND       │
       │                      │
       └──────────┬───────────┘
@@ -183,7 +186,7 @@ absorbs noise without creating back-EMF.
 | Series resistor SCK | 33–47 Ω | Dampens ringing on clock line |
 | Series resistor WS | 47–100 Ω | Dampens ringing on word-select line |
 | Series resistor SD | 47–100 Ω | Dampens ringing on data line |
-| Pulldown resistor | 100 kΩ | GPIO12 boot mode safety |
+| Pulldown resistor (optional) | 100 kΩ | Avoids floating SD input (not a boot requirement) |
 
 ### Expected Improvement
 

@@ -92,7 +92,6 @@ Offset  Field             Type     Description
 | 3    | CODEC    | ADPCM encoder error                |
 | 4    | NETWORK  | UDP/WiFi send failure              |
 | 5    | WATCHDOG | Server watchdog timeout (auto-stop)|
-| 6    | CONFIG   | Configuration error                |
 
 ## Audio Packet Format
 
@@ -115,22 +114,35 @@ Offset  Field           Type     Description
 14      bits            u16      Bits per sample (16 or 24)
 ```
 
+Multi-byte audio-header fields use little-endian order. `bits` reports the
+configured **I2S capture depth**, including when the codec is ADPCM; ADPCM
+itself encodes at 4 bits/sample and is decoded to 16-bit PCM. `bitrate` is the
+nominal coded bitrate and excludes frame and network headers. Sequence numbers
+advance on successful transport sends, so pre-send drops do not necessarily
+produce a detectable sequence gap.
+
 ### ADPCM Payload (codec=5)
 
-DVI4 IMA ADPCM (RFC 3551) format:
+IMA ADPCM (DVI4-style) with a **project-specific wire format** — not strict
+RFC 3551/RTP. Each channel block starts with a 4-byte header: signed 16-bit
+predictor in **little-endian**, 8-bit step index, one zero reserved byte.
+Encoder state continues across blocks; each header gives the decoder the
+starting state.
 
 **Mono:**
 ```
-[DVI4 header: predictor(2) + step_index(1) + reserved(1)] [ADPCM nibbles...]
+[block header: predictor(2, LE) + step_index(1) + reserved(1)] [ADPCM nibbles...]
 ```
 
 **Stereo:**
 ```
-[Left DVI4 header: 4 bytes]  [Left ADPCM nibbles...]
-[Right DVI4 header: 4 bytes] [Right ADPCM nibbles...]
+[Left block header: 4 bytes]  [Left ADPCM nibbles...]
+[Right block header: 4 bytes] [Right ADPCM nibbles...]
 ```
 
-Nibble packing: first sample in HIGH nibble, second sample in LOW nibble (RFC 3551 DVI4 convention).
+Nibble packing: first sample in HIGH nibble, second sample in LOW nibble.
+4 coded bits per sample: 16 kHz mono is 64 kbps before block, packet and
+network headers.
 
 ### PCM Payload (codec=6)
 
@@ -149,8 +161,10 @@ prefixed with a 2-byte big-endian length:
 [u16 length (big-endian)] [16-byte header] [payload]
         2 bytes                16 bytes       N bytes
 
-length = 16 + payload_len (max 1416, fits in u16)
+length = 16 + payload_len (max 1400, same ceiling as UDP; fits in u16)
 ```
+
+The 2-byte TCP prefix is **additional** to the 1400-byte audio-packet limit.
 
 The ESP8266 opens a listening socket on `stream_port` (from CONFIGURE).
 The server connects to `ESP_IP:stream_port` and reads:

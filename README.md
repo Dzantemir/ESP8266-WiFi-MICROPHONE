@@ -10,7 +10,9 @@
 [![Firmware](https://img.shields.io/badge/Firmware-v2.2-brightgreen.svg)]()
 [![Platform](https://img.shields.io/badge/Platform-ESP8266%20%7C%20Windows-lightgrey.svg)]()
 
-**24-bit I2S capture • TPDF dithering • IMA ADPCM / PCM • UDP / TCP / Raw 802.11 TX • BWSOLA packet-loss concealment • Adaptive jitter buffer • Latency catch-up • MxR-malloc heap • Real-time playback • WAV recording • Supervisor watchdog • WiFi boot retry**
+**24-bit I2S capture • TPDF dithering • IMA ADPCM / PCM • UDP / TCP / Raw 802.11 TX • BWSOLA packet-loss concealment • Adaptive jitter buffer • Latency catch-up • Optional MxR-malloc heap • Real-time playback • WAV recording • Supervisor watchdog • WiFi boot retry**
+
+> 📌 **Status:** firmware **v2.2**, protocol **EASSP v2.2** (INFO payload 58 bytes). No tagged releases yet — build from `main`.
 
 </div>
 
@@ -42,7 +44,7 @@
 - [📡 Protocol](#-protocol)
 - [🏗️ Transport Architecture](#️-transport-architecture)
 - [🛡️ Reliability & Auto-Recovery](#️-reliability--auto-recovery-1)
-- [💾 MxR-malloc (Custom Heap Allocator)](#-mxr-malloc-custom-heap-allocator)
+- [💾 MxR-malloc (Optional Heap Allocator)](#-mxr-malloc-optional-heap-allocator)
 - [📁 Project Structure](#-project-structure)
 - [⚙️ menuconfig Options](#️-menuconfig-options)
 - [🙏 Acknowledgments](#-acknowledgments)
@@ -192,10 +194,16 @@ change, including UDP↔TCP.
 </td>
 <td width="50%" valign="top">
 
-### 💾 MxR-malloc Heap
-- Custom heap allocator that **replaces the ESP8266 RTOS SDK default heap**
-- 8-byte **out-of-band** descriptors (no in-band headers), **best-fit**
-  allocation with early-exit heuristic
+### 💾 Optional MxR-malloc Heap
+- **Not included in this repository.** The firmware builds and runs with the
+  stock ESP8266 RTOS SDK heap by default; MxR hooks are weak symbols, so the
+  same sources work with or without the allocator
+- To use it, clone [Dzantemir/MXR-MALLOC](https://github.com/Dzantemir/MXR-MALLOC)
+  into `firmware/components/mxr_malloc/` and configure it under the
+  *MxR-Malloc* menu in `idf.py menuconfig`
+- When linked, MxR-malloc **replaces the SDK default heap**: 8-byte
+  **out-of-band** descriptors (no in-band headers), **best-fit** allocation
+  with early-exit heuristic
 - **Size-class regions**: 7 DRAM + 7 IRAM-fallback regions by default (up to
   32 + 32); configurable cross-region fallback trades isolation for capacity
 - **Anti-fragmentation**: anti-sliver expansion, per-arena cross-region guards
@@ -284,8 +292,8 @@ change, including UDP↔TCP.
  │                                 └─────┴─────┴───────┘  │
  │                                                         │
  │  ┌──────────────────────────────────────────────────┐  │
- │  │ MxR-malloc   (replaces SDK heap)                 │  │
- │  │   best-fit · anti-fragment · DRAM↔IRAM fallback  │  │
+ │  │ Optional MxR-malloc (not in this repo; stock SDK │  │
+ │  │ heap by default) — best-fit · anti-fragment      │  │
  │  └──────────────────────────────────────────────────┘  │
  │  ┌──────────────────────────────────────────────────┐  │
  │  │ Supervisor Task (optional; prio: 1 by default)  │  │
@@ -527,21 +535,26 @@ idf.py -p YOUR_SERIAL_PORT flash monitor
 
 </details>
 
-> **MxR-malloc**: the custom heap allocator is enabled and configured under
-> the *MxR-Malloc* menu in `idf.py menuconfig`. Its Kconfig defaults specify
-> seven DRAM size classes, Wrap integration and DRAM-first IRAM fallback.
-> Actual integration depends on the active `sdkconfig` and the linked SDK;
-> check the build and linker map for your configuration.
+> **MxR-malloc (optional)**: the custom heap allocator is **not** part of this
+> repository. The firmware builds and runs with the stock SDK heap. To use
+> MxR-malloc, place [Dzantemir/MXR-MALLOC](https://github.com/Dzantemir/MXR-MALLOC)
+> in `firmware/components/mxr_malloc/` and configure it under the *MxR-Malloc*
+> menu in `idf.py menuconfig` (Kconfig defaults: seven DRAM size classes, Wrap
+> integration, DRAM-first IRAM fallback). Actual integration depends on the
+> active `sdkconfig` and the linked SDK; check the build and linker map for
+> your configuration.
 
 > ⚠️ **`firmware/sdkconfig`**: the repository contains a `sdkconfig` from a
 > development build (48 kHz / PCM / AGC off / supervisor off, custom stacks,
-> MxR COMPAT, and TCP send timeout disabled). It is **not** the Kconfig default.
-> Review it with `idf.py menuconfig` before building; alternatively back it up
-> and remove it so Kconfig defaults are regenerated. Enable the TCP send
-> timeout before using TCP. COMPAT requires excluding the conflicting SDK heap
-> implementation; use WRAP or validate the final link. The file also contains
-> WiFi credentials: replace them and avoid publishing real secrets. Flashing
-> new firmware does not necessarily replace settings already saved in NVS.
+> MxR COMPAT settings, and TCP send timeout disabled). It is **not** the Kconfig
+> default. Review it with `idf.py menuconfig` before building; alternatively
+> back it up and remove it so Kconfig defaults are regenerated. Enable the TCP
+> send timeout before using TCP. The `CONFIG_MXR_*` lines are inert unless the
+> optional MxR-malloc component is present; COMPAT mode additionally requires
+> excluding the conflicting SDK heap implementation — use WRAP or validate the
+> final link. The file also contains WiFi credentials: replace them and avoid
+> publishing real secrets. Flashing new firmware does not necessarily replace
+> settings already saved in NVS.
 
 ### 2. Configure WiFi & Transport
 
@@ -887,9 +900,9 @@ Offset  Field           Type     Description
 
 > While streaming, only the server that sent CONFIGURE may reset the watchdog
 > with DISCOVER — packets from other hosts are ignored. The longer write-up
-> [`docs/protocol.md`](docs/protocol.md) is **partly outdated**, including its
-> ADPCM RFC-compatibility, TCP packet-size limit and error-code claims. When it
-> conflicts with this README or the current firmware/server code, use the code.
+> [`docs/protocol.md`](docs/protocol.md) documents the same wire format; when
+> it conflicts with this README or the current firmware/server code, use the
+> code.
 
 > **Protocol principle**: the receiver **never** dictates audio parameters.
 > CONFIGURE only tells the device *where* to send audio. The device is the
@@ -936,10 +949,10 @@ nominal coded bitrate and excludes frame and network headers. Sequence numbers
 advance on successful transport sends, so pre-send drops do not necessarily
 produce a detectable sequence gap.
 
-The older `docs/protocol.md` lists a 1416-byte TCP maximum; current firmware
-caps the whole audio packet (header + payload) at **1400 bytes**. See the
-custom ADPCM block layout in [ADPCM Details](#adpcm-details); neither the
-header nor the UDP/TCP stream is RTP.
+The whole audio packet (header + payload) is capped at **1400 bytes** for UDP,
+TCP and RawTX alike. See the custom ADPCM block layout in
+[ADPCM Details](#adpcm-details); neither the header nor the UDP/TCP stream is
+RTP.
 
 ### TCP Framing
 
@@ -1187,14 +1200,15 @@ sources (power + devicechange + waveOutWrite error) fire simultaneously.
 
 ---
 
-## 💾 MxR-malloc (Custom Heap Allocator)
+## 💾 MxR-malloc (Optional Heap Allocator)
 
-The firmware ships with **MxR-malloc**, a custom heap allocator that
-replaces the ESP8266 RTOS SDK's default heap. It lives in
-`firmware/components/mxr_malloc/` and is configured under the *MxR-Malloc*
-menu in `idf.py menuconfig`. The component is byte-identical to the standalone
-[MXR-MALLOC](https://github.com/Dzantemir/MXR-MALLOC) repository, where the
-full documentation lives.
+**MxR-malloc is not included in this repository.** The firmware builds and runs
+with the stock ESP8266 RTOS SDK heap; all MxR hooks in the firmware are weak
+symbols, so the same sources work with or without the allocator. To use it,
+clone [MXR-MALLOC](https://github.com/Dzantemir/MXR-MALLOC) into
+`firmware/components/mxr_malloc/` and configure it under the *MxR-Malloc* menu
+in `idf.py menuconfig`. When linked, MxR-malloc replaces the SDK's default
+heap; the full documentation lives in the standalone repository.
 
 ### Why a custom allocator?
 
@@ -1243,8 +1257,10 @@ mxr_dump();   // full region dump to log
 ```
 
 Kconfig defaults are 7 DRAM size classes, Wrap mode, DRAM-first IRAM fallback
-and DRAM-only ordinary allocations. The checked-in `sdkconfig` overrides some
-of these; see [Quick Start](#-quick-start) before building.
+and DRAM-only ordinary allocations. The checked-in `sdkconfig` contains
+`CONFIG_MXR_*` lines from a development build where the component was present;
+without the component they are inert. See [Quick Start](#-quick-start) before
+building.
 
 ---
 
@@ -1262,17 +1278,7 @@ ESP8266-WiFi-MICROPHONE/
 │   ├── sdkconfig                  # ⚠️ a development build's config, not the defaults — see Quick Start
 │   │
 │   ├── components/
-│   │   ├── mxr_malloc/            # MxR-malloc custom heap allocator
-│   │   |   ├── CMakeLists.txt     # Region validation + wrap flags
-│   │   |   ├── Kconfig.projbuild  # MxR-Malloc menu
-│   │   |   ├── mxr_malloc.c       # Core allocator
-│   │   |   ├── mxr_heap_wrap.c    # Wrap-mode hooks (--wrap=heap_caps_*)
-│   │   |   ├── mxr_heap_compat.c  # ESP heap compat layer
-│   │   |   ├── mxr_heap_port.c    # Port-mode (direct malloc/free)
-│   │   |   ├── include/mxr_malloc.h
-│   │   |   └── ld/mxr_sections.lf # .bss.mxriram → SDK .iram0.bss mapping
-│   │   |
-│   │   └── i2s_custom/            # Patched I2S driver (replaces the SDK one)
+│   │   ├── i2s_custom/            # Patched I2S driver (replaces the SDK one)
 │   │       ├── CMakeLists.txt
 │   │       ├── i2s.c
 │   │       └── include/driver/i2s.h
@@ -1319,6 +1325,9 @@ ESP8266-WiFi-MICROPHONE/
 │           ├── wifi_sta.h / svc_port.h / at_cmd.h / at_internal.h
 │           ├── socket_util.h / battery.h
 │           └── tx_stall.h             # LMAC data-TX wedge detector (not in build)
+│
+│   └── (optional) components/mxr_malloc/  # MxR-malloc heap allocator —
+│       not in this repo; clone Dzantemir/MXR-MALLOC here to use it
 │
 ├── server/                        # Windows receiver (PowerBASIC 10)
 │   ├── eassp_server.bas           # PBMAIN, single-instance mutex, dialog
@@ -1488,13 +1497,14 @@ checked-in `sdkconfig` and existing NVS values may override them.
 |--------|:-------:|-------------|
 | `STREAMER_MAX_FRAME_MS` | 20 | Upper bound (5–60 ms); preferred durations are tried first, with fallback and shorter retries as needed |
 
-### MxR-Malloc
+### MxR-Malloc (optional, not in this repo)
 
-Configured under the separate **MxR-Malloc** menu. Key options: max DRAM/IRAM
-descriptors, descriptor table placement, integration mode (Wrap/Compat/Port),
-region configuration, anti-sliver, best-fit early-exit, cross-region fallback
-guards. Review the active configuration and validate the final link on your
-SDK version.
+Configured under the separate **MxR-Malloc** menu — only present when the
+optional component is placed in `firmware/components/mxr_malloc/`. Key
+options: max DRAM/IRAM descriptors, descriptor table placement, integration
+mode (Wrap/Compat/Port), region configuration, anti-sliver, best-fit
+early-exit, cross-region fallback guards. Review the active configuration and
+validate the final link on your SDK version.
 
 > **TCP**: `CONFIG_LWIP_SO_REUSE=y` (Component config → LWIP → Enable
 > SO_REUSEADDR) sets `SO_REUSEADDR` on the listening socket. It is optional —
