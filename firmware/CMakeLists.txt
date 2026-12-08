@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.5)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-
+set(EXCLUDE_COMPONENTS mxr_malloc coap esp-tls esp-wolfssl esp_http_client esp_https_ota freemodbus mdns mqtt spiffs vfs wear_levelling wifi_provisioning wpa_supplicant)
 
 #message(STATUS "MXR_DEBUG: _link_flags = [-T${CMAKE_CURRENT_SOURCE_DIR}/ld/esp8266.project.ld.in]")
 #get_target_property(_link_flags ${COMPONENT_LIB} INTERFACE_LINK_LIBRARIES)
@@ -18,6 +18,18 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 #    )
 #endif()
 project(esp-adpcm-streamer)
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
