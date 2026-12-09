@@ -42,6 +42,7 @@
 #include "board_config.h"
 #include "at_cmd.h"
 #include "config_mgr.h"
+#include "mac_util.h"
 #include "svc_port.h"
 #include "svc_protocol.h"
 #include "wifi_sta.h"
@@ -78,6 +79,9 @@ static void cmd_wifi_query(void);
 static void cmd_wifi_set(const char *args);
 static void cmd_host_query(void);
 static void cmd_host_set(const char *args);
+static void cmd_bssid_query(void);
+static void cmd_bssid_set(const char *args);
+static void cmd_apinfo_query(void);
 static void cmd_port_query(void);
 static void cmd_port_set(const char *args);
 static void cmd_txpwr_query(void);
@@ -120,6 +124,41 @@ void cmd_at(void)
  * only need to reject AT+NAME? (is_query=true). For arg-taking commands,
  * bare AT+NAME (is_query=false, args=NULL) is rejected by the handler.
  * Adding a new command = 1 row in AT_COMMANDS + 1 handler here. */
+
+/* AT+BSSID / AT+APINFO — pin the station to one access point.
+ * Needed when two APs broadcast the same SSID (e.g. two open networks with
+ * the same name): without a pin the station joins whichever wins the scan
+ * and may hop to the neighbour's AP after a reconnect. */
+esp_err_t cmd_bssid(uart_port_t uart, bool is_query, const char *args)
+{
+    (void)uart;
+    if (is_query)
+    {
+        cmd_bssid_query();
+        return ESP_OK;
+    }
+    if (args)
+    {
+        cmd_bssid_set(args);
+        return ESP_OK;
+    }
+    at_send_error();
+    return ESP_OK;
+}
+
+esp_err_t cmd_apinfo(uart_port_t uart, bool is_query, const char *args)
+{
+    (void)uart;
+    (void)args;
+    if (is_query || !args)
+    {
+        cmd_apinfo_query();
+        return ESP_OK;
+    }
+    at_send_data("+ERR:AT+APINFO takes no value (query only)\r\n");
+    at_send_error();
+    return ESP_OK;
+}
 
 /* Non-arg commands: AT+NAME (bare) runs the impl; AT+NAME? → ERROR here;
  * AT+NAME=val → ERROR by the dispatch (takes_args=false). */
@@ -532,6 +571,9 @@ static void cmd_help_impl(void)
     at_send_str("+HELP:AT+WIFI?       - show WiFi settings\r\n");
     at_send_str("+HELP:AT+WIFI=s,pwd  - set WiFi (auto-save, applied immediately)\r\n");
     at_send_str("+HELP:                  quoted form: AT+WIFI=\"ssid,with,comma\",\"pwd\"\r\n");
+    at_send_str("+HELP:AT+BSSID?      - show/query the pinned access point (its MAC)\r\n");
+    at_send_str("+HELP:AT+BSSID=a:b:c:d:e:f - join ONLY that AP (same SSID, two APs?); '' clears\r\n");
+    at_send_str("+HELP:AT+APINFO      - which AP we are on: BSSID, channel, RSSI, pin check\r\n");
     at_send_str("+HELP:AT+HOST?       - show DHCP hostname\r\n");
     at_send_str("+HELP:AT+HOST=name   - set hostname (max 23 chars, auto-save, restart)\r\n");
     at_send_str("+HELP:AT+PORT?       - show service/discovery port\r\n");
@@ -603,6 +645,9 @@ static void cmd_wifi_query(void)
     /* FIX (H11): see FIXES.md — mask the WiFi password (no AT auth). */
     size_t plen = strlen(cfg.wifi_password);
     at_send_data("+WIFI:password=<%u chars, hidden>\r\n", (unsigned)plen);
+    at_send_data("+WIFI:bssid=\"%s\" (%s)\r\n",
+                 cfg.wifi_bssid[0] ? cfg.wifi_bssid : "",
+                 cfg.wifi_bssid[0] ? "pinned to one AP" : "any AP");
     at_send_ok();
 }
 
@@ -778,8 +823,11 @@ static void cmd_wifi_set(const char *args)
         return;
     }
 
-    /* Apply immediately — reconnect to the new AP. */
-    err = wifi_sta_reconfigure(ssid, pwd);
+    /* Apply immediately — reconnect to the new AP, keeping the BSSID pin
+     * (AT+WIFI does not touch it; AT+BSSID is the command for that). */
+    device_config_t cfg_bssid;
+    config_get_copy(&cfg_bssid);
+    err = wifi_sta_reconfigure(ssid, pwd, cfg_bssid.wifi_bssid);
     memset(pwd, 0, sizeof(pwd));
     if (err != ESP_OK)
     {
@@ -1458,6 +1506,17 @@ static void cmd_status_impl(void)
         {
             at_send_data("+STATUS:ip=error\r\n");
         }
+        /* Which of the identically named APs are we on, and does it match
+         * the configured BSSID pin? */
+        wifi_ap_record_t ap;
+        if (wifi_sta_ap_info(&ap))
+            at_send_data("+STATUS:ap_bssid=%02X:%02X:%02X:%02X:%02X:%02X ch=%u rssi=%d\r\n",
+                         ap.bssid[0], ap.bssid[1], ap.bssid[2],
+                         ap.bssid[3], ap.bssid[4], ap.bssid[5],
+                         (unsigned)ap.primary, (int)ap.rssi);
+        at_send_data("+STATUS:bssid_pin=\"%s\" %s\r\n",
+                     cfg.wifi_bssid[0] ? cfg.wifi_bssid : "any",
+                     wifi_sta_bssid_pin(NULL) ? "(applied)" : "(not applied)");
     }
     at_send_data("+STATUS:svc_port=%u\r\n", (unsigned)cfg.svc_port);
     at_send_data("+STATUS:svc_running=%s\r\n", st.running ? "YES" : "NO");
@@ -1675,3 +1734,129 @@ static void cmd_log_query(void)
     at_send_ok();
 }
 
+/* ====================================================================
+ * AT+BSSID / AT+APINFO — which access point to join
+ * ==================================================================== */
+
+static void cmd_bssid_query(void)
+{
+    device_config_t cfg;
+    config_get_copy(&cfg);
+
+    uint8_t applied[6];
+    bool applied_pin = wifi_sta_bssid_pin(applied);
+    char applied_txt[WIFI_BSSID_STR_MAX];
+    applied_txt[0] = '\0';
+    if (applied_pin)
+        mac_format(applied, applied_txt);
+
+    at_send_data("+BSSID:\"%s\" (%s)\r\n",
+                 cfg.wifi_bssid[0] ? cfg.wifi_bssid : "",
+                 cfg.wifi_bssid[0] ? "pinned to this AP"
+                                   : "not pinned - any AP with the SSID");
+    at_send_data("+BSSID:applied=%s\r\n", applied_pin ? applied_txt : "none");
+
+    /* The running radio vs. what is stored in NVS: if they differ, the
+     * change has not reached the driver yet (needs a reconnect / AT+RST). */
+    if (cfg.wifi_bssid[0])
+    {
+        if (!(applied_pin && strcmp(applied_txt, cfg.wifi_bssid) == 0))
+            at_send_data("+BSSID:stored but not applied yet - AT+RST (or a "
+                         "reconnect) is needed\r\n");
+    }
+    at_send_ok();
+}
+
+static void cmd_bssid_set(const char *args)
+{
+    /* Empty value (AT+BSSID=) clears the pin. */
+    const char *val = args;
+    while (*val == ' ' || *val == '\t')
+        val++;
+
+    esp_err_t err = config_set_wifi_bssid(val);
+    if (err != ESP_OK)
+    {
+        at_send_data("+ERR:BSSID must be aa:bb:cc:dd:ee:ff (or empty to clear)\r\n");
+        at_send_error();
+        return;
+    }
+
+    device_config_t cfg;
+    config_get_copy(&cfg);
+
+    if (!cfg.wifi_bssid[0])
+        at_send_data("+BSSID:cleared - the station will join any AP with SSID \"%s\"\r\n",
+                     cfg.wifi_ssid);
+    else
+        at_send_data("+BSSID:%s saved - the station will join ONLY this AP "
+                     "with SSID \"%s\"\r\n", cfg.wifi_bssid, cfg.wifi_ssid);
+
+    /* Apply now when possible: switching between two APs of the same SSID
+     * does not need a reboot. RawTX has no station to reconfigure. */
+    if (stream_mode_current_transport() == TRANSPORT_MODE_RAWTX)
+    {
+        at_send_data("+BSSID:RawTX mode - saved, applies after AT+RST\r\n");
+        at_send_ok();
+        return;
+    }
+    /* Switching APs needs a clean disconnect first; the driver occasionally
+     * rejects esp_wifi_set_config() right after a disconnect, so retry a few
+     * times before telling the user to reboot. */
+    for (int attempt = 1; attempt <= 3; attempt++)
+    {
+        err = wifi_sta_reconfigure(cfg.wifi_ssid, cfg.wifi_password, cfg.wifi_bssid);
+        if (err == ESP_OK)
+            break;
+        ESP_LOGW(TAG, "AT+BSSID: reconfigure attempt %d failed: %s",
+                 attempt, esp_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(300));
+    }
+    if (err == ESP_OK)
+        at_send_data("+BSSID:saved, reconnecting... (check AT+APINFO in a few seconds)\r\n");
+    else
+        at_send_data("+BSSID:saved but reconfigure failed (%s) - AT+RST required\r\n",
+                     esp_err_to_name(err));
+    at_send_ok();
+}
+
+static void cmd_apinfo_query(void)
+{
+    device_config_t cfg;
+    config_get_copy(&cfg);
+
+    at_send_data("+APINFO:ssid=\"%s\" bssid_pin=\"%s\"\r\n",
+                 cfg.wifi_ssid,
+                 cfg.wifi_bssid[0] ? cfg.wifi_bssid : "any");
+
+    wifi_ap_record_t ap;
+    if (!wifi_sta_ap_info(&ap))
+    {
+        at_send_data("+APINFO:not associated (no AP record)\r\n");
+        at_send_ok();
+        return;
+    }
+
+    at_send_data("+APINFO:connected_bssid=%02X:%02X:%02X:%02X:%02X:%02X\r\n",
+                 ap.bssid[0], ap.bssid[1], ap.bssid[2],
+                 ap.bssid[3], ap.bssid[4], ap.bssid[5]);
+    at_send_data("+APINFO:channel=%u rssi=%d dBm\r\n",
+                 (unsigned)ap.primary, (int)ap.rssi);
+    at_send_data("+APINFO:authmode=%d\r\n", (int)ap.authmode);
+
+    uint8_t pin[6];
+    if (wifi_sta_bssid_pin(pin))
+    {
+        if (memcmp(pin, ap.bssid, 6) == 0)
+            at_send_data("+APINFO:pin=MATCH (this is the configured AP)\r\n");
+        else
+            at_send_data("+APINFO:pin=MISMATCH - connected to another AP, "
+                         "AT+RST to force the pinned one\r\n");
+    }
+    else
+    {
+        at_send_data("+APINFO:pin=none (any AP with this SSID; set AT+BSSID to "
+                     "fix it to one)\r\n");
+    }
+    at_send_ok();
+}

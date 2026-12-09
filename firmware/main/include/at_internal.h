@@ -62,6 +62,10 @@ esp_err_t cmd_gmr(uart_port_t uart, bool is_query, const char *args);
 esp_err_t cmd_help(uart_port_t uart, bool is_query, const char *args);
 esp_err_t cmd_wifi(uart_port_t uart, bool is_query, const char *args);
 esp_err_t cmd_host(uart_port_t uart, bool is_query, const char *args);
+/* Pick ONE access point by its BSSID (several APs can share an SSID) and
+ * the diagnostic that shows which one the station is really on. */
+esp_err_t cmd_bssid(uart_port_t uart, bool is_query, const char *args);
+esp_err_t cmd_apinfo(uart_port_t uart, bool is_query, const char *args);
 esp_err_t cmd_port(uart_port_t uart, bool is_query, const char *args);
 esp_err_t cmd_txpwr(uart_port_t uart, bool is_query, const char *args);
 esp_err_t cmd_rate(uart_port_t uart, bool is_query, const char *args);

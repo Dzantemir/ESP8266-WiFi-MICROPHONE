@@ -245,6 +245,8 @@ const at_cmd_entry_t AT_COMMANDS[] = {
     { "STATUS",     cmd_status,     false },
     { "FACTORY",    cmd_factory,    false },
     { "HOST",       cmd_host,       true  },
+    { "BSSID",      cmd_bssid,      true  },   /* pin the STA to one AP     */
+    { "APINFO",     cmd_apinfo,     false },   /* which AP am I on?         */
     { "GAIN",       cmd_gain,       true  },
     { "AGC",        cmd_agc,        true  },
     { "CODEC",      cmd_codec,      true  },

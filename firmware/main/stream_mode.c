@@ -45,7 +45,7 @@ static const char *TAG = "stream_mode";
 static esp_err_t udp_wifi_init(const device_config_t *cfg)
 {
     esp_err_t err = wifi_sta_init(cfg->wifi_ssid, cfg->wifi_password,
-                                  cfg->hostname, cfg->tx_power);
+                                  cfg->wifi_bssid, cfg->hostname, cfg->tx_power);
     if (err != ESP_OK)
     {
         ESP_LOGE(TAG, "UDP: WiFi STA init failed: %s", esp_err_to_name(err));
@@ -252,7 +252,7 @@ static const stream_mode_ops_t s_rawtx_ops = {
 static esp_err_t tcp_wifi_init(const device_config_t *cfg)
 {
     esp_err_t err = wifi_sta_init(cfg->wifi_ssid, cfg->wifi_password,
-                                  cfg->hostname, cfg->tx_power);
+                                  cfg->wifi_bssid, cfg->hostname, cfg->tx_power);
     if (err != ESP_OK)
     {
         ESP_LOGE(TAG, "TCP: WiFi STA init failed: %s", esp_err_to_name(err));

@@ -2,6 +2,7 @@
 #define WIFI_STA_H
 
 #include "esp_err.h"
+#include "esp_wifi_types.h" /* wifi_ap_record_t (wifi_sta_ap_info) */
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -28,13 +29,30 @@
  * (disconnect + lwIP DHCP reset + reconnect).
  */
 
+/* Join an AP. `bssid` (may be NULL/empty) pins the station to ONE access
+ * point: needed when several APs broadcast the same SSID (e.g. two open
+ * networks with the same name) and the device must not end up on the wrong
+ * one. Accepts "aa:bb:cc:dd:ee:ff" (also '-', '.' or no separators); empty
+ * or all-zero = join any AP with that SSID. A malformed value is logged and
+ * ignored (SSID-only connect) so a bad NVS entry can never brick the boot. */
 esp_err_t wifi_sta_init(const char *ssid, const char *password,
-                        const char *hostname, uint8_t tx_power);
+                        const char *bssid, const char *hostname,
+                        uint8_t tx_power);
 esp_err_t wifi_sta_init_raw(uint8_t channel, uint8_t tx_power);
 esp_err_t wifi_sta_deinit(void);
-esp_err_t wifi_sta_reconfigure(const char *ssid, const char *password);
+/* Re-apply credentials AND the BSSID pin (pass the new/current bssid).
+ * AT+WIFI / AT+BSSID use this to switch networks without a reboot. */
+esp_err_t wifi_sta_reconfigure(const char *ssid, const char *password,
+                               const char *bssid);
 esp_err_t wifi_sta_wait_connected(uint32_t timeout_ms);
 bool wifi_sta_is_connected(void);
 esp_err_t wifi_sta_set_tx_power(uint8_t tx_power);
+
+/* Diagnostic for the "which of the identically named APs am I on" problem:
+ * returns true and fills `info` when the station is associated. */
+bool wifi_sta_ap_info(wifi_ap_record_t *info);
+/* The BSSID pin currently applied to the radio. `bssid` may be NULL when
+ * the caller only wants to know whether a pin is active. */
+bool wifi_sta_bssid_pin(uint8_t bssid[6]);
 
 #endif /* WIFI_STA_H */

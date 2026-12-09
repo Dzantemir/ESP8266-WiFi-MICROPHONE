@@ -17,9 +17,11 @@
 /* ---- Project includes ---- */
 #include "board_config.h"
 #include "config_mgr.h"
+#include "mac_util.h"
 /* stream_control.h: streaming_get_frame_ms() / streaming_frame_ms_known()
  * prototypes (2-E LOW — previously declared as fragile `extern` in init()). */
 #include "stream_control.h"
+
 
 /* ---- Board config data tables (defined once here, shared via extern
  *      in board_audio.h). FIX (F-E LOW): previously these were `static const`
@@ -60,6 +62,10 @@ static bool s_initialized = false;
 
 /* ---- Defaults from board_config.h ---- */
 
+/* BSSID validator/normaliser (defined further down, next to the public
+ * setter). The NVS loader needs it too, hence the early declaration. */
+static esp_err_t bssid_validate_normalise(const char *in, char *out, size_t out_sz);
+
 static void set_defaults(device_config_t *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
@@ -79,6 +85,8 @@ static void set_defaults(device_config_t *cfg)
             cfg->wifi_password[0] = '\0';
         }
     }
+    strncpy(cfg->wifi_bssid, WIFI_BSSID_DEFAULT, sizeof(cfg->wifi_bssid) - 1);
+    cfg->wifi_bssid[sizeof(cfg->wifi_bssid) - 1] = '\0';
     strncpy(cfg->hostname, WIFI_HOSTNAME_DEFAULT, sizeof(cfg->hostname) - 1);
     cfg->tx_power = WIFI_TX_POWER_DEFAULT;
     cfg->svc_port = SVC_PORT_DEFAULT;
@@ -149,6 +157,33 @@ static esp_err_t load_from_nvs(device_config_t *cfg)
     {
         ESP_LOGI(TAG, "load_from_nvs: empty password - open AP mode");
     }
+    /* Optional BSSID pin. A value that no longer parses (hand-edited NVS,
+     * corrupted entry) is dropped instead of blocking the boot - joining
+     * any AP with the SSID is the safe fallback. */
+    len = sizeof(cfg->wifi_bssid);
+    e = nvs_get_str(h, "bssid", cfg->wifi_bssid, &len);
+    if (e != ESP_OK)
+    {
+        strncpy(cfg->wifi_bssid, WIFI_BSSID_DEFAULT, sizeof(cfg->wifi_bssid) - 1);
+        cfg->wifi_bssid[sizeof(cfg->wifi_bssid) - 1] = '\0';
+    }
+    else if (cfg->wifi_bssid[0])
+    {
+        /* Validate only - the loader must not write to NVS. */
+        char norm[WIFI_BSSID_STR_MAX];
+        if (bssid_validate_normalise(cfg->wifi_bssid, norm, sizeof(norm)) != ESP_OK)
+        {
+            ESP_LOGW(TAG, "load_from_nvs: stored BSSID \"%s\" is invalid - cleared",
+                     cfg->wifi_bssid);
+            cfg->wifi_bssid[0] = '\0';
+        }
+        else
+        {
+            strncpy(cfg->wifi_bssid, norm, sizeof(cfg->wifi_bssid) - 1);
+            cfg->wifi_bssid[sizeof(cfg->wifi_bssid) - 1] = '\0';
+        }
+    }
+
     len = sizeof(cfg->hostname);
     e = nvs_get_str(h, "host", cfg->hostname, &len);
     if (e != ESP_OK || !cfg->hostname[0])
@@ -212,6 +247,8 @@ static esp_err_t save_to_nvs(const device_config_t *cfg)
      * Any attacker with flash access can read it. NVS encryption
      * (if supported by the SDK) should be enabled for production. */
     if ((e = nvs_set_str(h, "pass", cfg->wifi_password)) != ESP_OK)
+        goto save_fail;
+    if ((e = nvs_set_str(h, "bssid", cfg->wifi_bssid)) != ESP_OK)
         goto save_fail;
     if ((e = nvs_set_str(h, "host", cfg->hostname)) != ESP_OK)
         goto save_fail;
@@ -700,6 +737,85 @@ esp_err_t config_set_wifi(const char *ssid, const char *password)
         ESP_LOGE(TAG, "Config save failed, in-memory state rolled back: %s", esp_err_to_name(err));
     /* Wipe the captured plaintext password (L29). */
     memset(old_pass, 0, sizeof(old_pass));
+    return err;
+}
+
+/* Pin the station to one AP (BSSID).
+ *
+ * The validator below is shared by AT+BSSID, the NVS loader and the setter,
+ * so all three accept exactly the same syntax:
+ *   "aa:bb:cc:dd:ee:ff"  (also '-' or '.' separators, any case)
+ *   "aabbccddeeff"       (no separators)
+ *   "" / all zeroes      -> clear the pin (join any AP with our SSID)
+ * A multicast MAC is rejected: it can never be an access point.
+ * Returns ESP_OK and writes the normalised "aa:bb:cc:dd:ee:ff" (or "" for
+ * "no pin") into `out`. */
+static esp_err_t bssid_validate_normalise(const char *in, char *out, size_t out_sz)
+{
+    if (!in || !out || out_sz < WIFI_BSSID_STR_MAX)
+        return ESP_ERR_INVALID_ARG;
+
+    out[0] = '\0'; /* default: no pin */
+
+    /* Tolerate surrounding spaces and quotes: AT+BSSID="aa:bb:cc:dd:ee:ff" */
+    while (*in == ' ' || *in == '\t' || *in == '"')
+        in++;
+    size_t len = strlen(in);
+    while (len > 0 && (in[len - 1] == ' ' || in[len - 1] == '\t' || in[len - 1] == '"'))
+        len--;
+    if (len == 0)
+        return ESP_OK; /* empty -> clear */
+
+    if (len != 17 && len != 12)
+        return ESP_ERR_INVALID_ARG;
+
+    uint8_t mac[6];
+    if (!mac_parse(in, len, mac))
+        return ESP_ERR_INVALID_ARG;
+    if (mac_is_multicast(mac))
+    {
+        ESP_LOGW(TAG, "BSSID: %02x:.. has the multicast bit set - not an AP", mac[0]);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* Always store the canonical lower-case form, whatever went in. */
+    char txt[WIFI_BSSID_STR_MAX];
+    mac_format(mac, txt);
+    strncpy(out, txt, out_sz - 1);
+    out[out_sz - 1] = '\0';
+    return ESP_OK;
+}
+
+esp_err_t config_set_wifi_bssid(const char *bssid)
+{
+    char normalised[WIFI_BSSID_STR_MAX];
+    esp_err_t verr = bssid_validate_normalise(bssid, normalised, sizeof(normalised));
+    if (verr != ESP_OK)
+    {
+        ESP_LOGW(TAG, "config_set_wifi_bssid: '%s' is not a valid AP MAC", bssid ? bssid : "");
+        return verr;
+    }
+    if (!s_mutex)
+    {
+        ESP_LOGE(TAG, "config mutex not initialized");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    char old[sizeof(s_config.wifi_bssid)];
+    memcpy(old, s_config.wifi_bssid, sizeof(old));
+    strncpy(s_config.wifi_bssid, normalised, sizeof(s_config.wifi_bssid) - 1);
+    s_config.wifi_bssid[sizeof(s_config.wifi_bssid) - 1] = '\0';
+    esp_err_t err = save_locked();
+    if (err != ESP_OK)
+        memcpy(s_config.wifi_bssid, old, sizeof(old));
+    xSemaphoreGive(s_mutex);
+
+    if (err == ESP_OK)
+        ESP_LOGI(TAG, "Config saved to NVS (bssid=\"%s\")",
+                 s_config.wifi_bssid[0] ? normalised : "<any AP>");
+    else
+        ESP_LOGE(TAG, "Config save failed, bssid rolled back: %s", esp_err_to_name(err));
     return err;
 }
 

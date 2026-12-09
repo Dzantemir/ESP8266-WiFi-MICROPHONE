@@ -30,6 +30,10 @@
 typedef struct {
     char     wifi_ssid[33];
     char     wifi_password[65];
+    /* Optional: MAC of the ONE access point to join when several APs share
+     * our SSID (e.g. two open networks with the same name). Empty / all
+     * zeroes = join any AP with that SSID (default). See AT+BSSID. */
+    char     wifi_bssid[18];
     char     hostname[24];         /* DHCP hostname (1-23 chars + NUL) */
     uint8_t  tx_power;          /* dBm */
     uint16_t svc_port;          /* EASSP UDP port */
@@ -55,6 +59,10 @@ void config_get_copy(device_config_t *cfg);
 
 /* Setters - each saves to NVS immediately */
 esp_err_t config_set_wifi(const char *ssid, const char *password);
+/* Pin the station to one AP by its BSSID. Accepts "aa:bb:cc:dd:ee:ff"
+ * (also '-', '.' or no separators); "" and the all-zero MAC clear the pin.
+ * The multicast bit is rejected: such a MAC cannot be an AP. */
+esp_err_t config_set_wifi_bssid(const char *bssid);
 esp_err_t config_set_hostname(const char *hostname);
 esp_err_t config_set_tx_power(uint8_t tx_power);
 esp_err_t config_set_svc_port(uint16_t port);

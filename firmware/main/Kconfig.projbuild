@@ -377,6 +377,27 @@ menu "ADPCM Streamer Configuration"
                 Leave EMPTY for open (no-password) networks.
                 Runtime: AT+WIFI=ssid,password or AT+WIFI=ssid (open).
 
+        config STREAMER_WIFI_BSSID
+            string "Access point BSSID to join (aa:bb:cc:dd:ee:ff, empty = any)"
+            default ""
+            help
+                Join exactly ONE access point, identified by its radio MAC.
+
+                Needed when several APs broadcast the SAME SSID - two open
+                networks both called "FreeWiFi", a router plus its repeater,
+                a mesh node, or the neighbour's identically named network.
+                Without this the station associates with whichever AP wins
+                the scan (strongest signal) and can hop to the other one
+                after a reconnect, which is invisible over EASSP.
+
+                How to find it: run AT+APINFO on the device (or
+                AT+STATUS / a WiFi scanner on the PC) while it is connected
+                to the right AP - "connected_bssid" is the value to paste
+                here. Runtime: AT+BSSID=aa:bb:cc:dd:ee:ff (AT+BSSID= clears).
+
+                Empty (default) or 00:00:00:00:00:00 = no pin. A MAC with
+                the multicast bit set is rejected - it cannot be an AP.
+
         config STREAMER_WIFI_HOSTNAME
             string "WiFi hostname"
             default "esp-streamer"

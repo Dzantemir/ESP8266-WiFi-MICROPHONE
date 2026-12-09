@@ -1,7 +1,7 @@
 #ifndef BOARD_WIFI_H
 #define BOARD_WIFI_H
 
-/* WiFi defaults, TX power, boot retry, channels.
+/* WiFi defaults, TX power, boot retry, channels, AP selection (BSSID pin).
  * Extracted from board_config.h (R3-C). */
 
 #include "sdkconfig.h"
@@ -23,6 +23,24 @@
 #else
 #define WIFI_PASSWORD_DEFAULT    "12345678"
 #endif
+
+/* ---- AP selection (BSSID pin) --------------------------------------
+ * Two access points can broadcast the same SSID (two open "FreeWiFi"
+ * routers, a router plus its repeater, a mesh node, the neighbour's
+ * identically named network). With only an SSID the station associates
+ * with whichever AP wins the scan - by default the strongest signal - and
+ * can hop to the other one after a reconnect, which is invisible over
+ * EASSP: the device reports "connected" either way.
+ *
+ * These defaults feed device_config_t.wifi_bssid, which wifi_sta_init()
+ * translates into wifi_sta_config_t.bssid_set/bssid (join exactly that AP,
+ * or fail). "" / "00:00:00:00:00:00" = no pin. Runtime: AT+BSSID. */
+#ifdef CONFIG_STREAMER_WIFI_BSSID
+#define WIFI_BSSID_DEFAULT           CONFIG_STREAMER_WIFI_BSSID
+#else
+#define WIFI_BSSID_DEFAULT           ""
+#endif
+#define WIFI_BSSID_SENTINEL          "00:00:00:00:00:00"
 
 #ifdef CONFIG_ESP8266_PHY_MAX_WIFI_TX_POWER
 #define WIFI_TX_POWER_DEFAULT    CONFIG_ESP8266_PHY_MAX_WIFI_TX_POWER
@@ -127,4 +145,3 @@
 #define WIFI_RAW_START_TIMEOUT_MS  3000
 
 #endif /* BOARD_WIFI_H */
-

@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "pipeline.c" "supervisor.c" "stream_control.c" "wifi_sta.c" "svc_port.c" "at_cmd.c" "at_handlers.c" "config_mgr.c" "i2s_capture.c" "agc.c" "adpcm_encoder.c" "tpdf_dither.c" "udp_stream.c" "tcp_stream.c" "rawtx_stream.c" "stream_mode.c" "socket_util.c" "battery.c"
+    SRCS "main.c" "pipeline.c" "supervisor.c" "stream_control.c" "wifi_sta.c" "svc_port.c" "at_cmd.c" "at_handlers.c" "config_mgr.c" "i2s_capture.c" "agc.c" "adpcm_encoder.c" "tpdf_dither.c" "udp_stream.c" "tcp_stream.c" "rawtx_stream.c" "stream_mode.c" "socket_util.c" "mac_util.c" "battery.c"
     INCLUDE_DIRS include
 )
 
@@ -21,6 +21,19 @@ if(_wifi_ssid_len LESS 1 OR _wifi_ssid_len GREATER 32)
     message(WARNING
         "STREAMER_WIFI_SSID length ${_wifi_ssid_len} is invalid. "
         "Must be 1-32 characters (802.11 SSID limit).")
+endif()
+
+# ---- WiFi BSSID pin: empty or a valid unicast MAC ----
+if(NOT "${CONFIG_STREAMER_WIFI_BSSID}" STREQUAL "")
+    string(REPLACE "-" ":" _bssid "${CONFIG_STREAMER_WIFI_BSSID}")
+    string(REPLACE "." ":" _bssid "${_bssid}")
+    if(NOT _bssid MATCHES "^([0-9A-Fa-f][0-9A-Fa-f]:){5}[0-9A-Fa-f][0-9A-Fa-f]$"
+       AND NOT _bssid MATCHES "^[0-9A-Fa-f]{12}$")
+        message(WARNING
+            "STREAMER_WIFI_BSSID '${CONFIG_STREAMER_WIFI_BSSID}' is not a MAC "
+            "address (aa:bb:cc:dd:ee:ff). The station will join any AP with "
+            "the configured SSID.")
+    endif()
 endif()
 
 # ---- WiFi hostname: 1-23 chars (24-byte field with NUL) ----
